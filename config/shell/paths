@@ -14,6 +14,11 @@ if [ -n "${PATH##*/usr/local/bin*}" ]; then
     export PATH="/usr/local/bin:${PATH}"
 fi
 
+# Homebrew curl (keg-only; has PQC key exchange)
+if [ -d /opt/homebrew/opt/curl/bin ]; then
+    export PATH="/opt/homebrew/opt/curl/bin:$PATH"
+fi
+
 # Homebrew postgresql
 if [ -d /opt/homebrew/opt/postgresql@15/bin ]; then
     export PATH="/opt/homebrew/opt/postgresql@15/bin:$PATH"
