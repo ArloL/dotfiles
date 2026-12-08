@@ -1,5 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "cleanupPeriodDays": 7300,
   "env": {
     "CLAUDE_CODE_DISABLE_MOUSE_CLICKS": "1"
   },
@@ -7,7 +8,6 @@
     "commit": "",
     "pr": ""
   },
-  "cleanupPeriodDays": 7300,
   "permissions": {
     "allow": [
       "Bash(git push --force-with-lease:*)"
@@ -69,7 +69,8 @@
     "gopls-lsp@claude-plugins-official": false,
     "superpowers@claude-plugins-official": true,
     "elements-of-style@elements-of-style-dev": true,
-    "modularity@vladikk-modularity": true
+    "modularity@vladikk-modularity": true,
+    "plannotator@plannotator": true
   },
   "extraKnownMarketplaces": {
     "vladikk-modularity": {
@@ -83,12 +84,18 @@
         "source": "github",
         "repo": "obra/the-elements-of-style"
       }
+    },
+    "plannotator": {
+      "source": {
+        "source": "github",
+        "repo": "backnotprop/plannotator"
+      }
     }
   },
   "effortLevel": "high",
   "modelSettings": {
     "claude-opus-5-5": {
-            "effortLevel": "high"
+      "effortLevel": "high"
     }
   },
   "awaySummaryEnabled": false,
