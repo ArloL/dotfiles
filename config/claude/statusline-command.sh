@@ -4,7 +4,7 @@ set -o errexit
 set -o nounset
 
 input=$(cat)
-printf '%s' "$input" > ~/.claude/statusline-latest.json
+printf '%s' "$input" > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-latest.json"
 
 NOW=$(date +%s)
 

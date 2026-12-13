@@ -170,6 +170,19 @@ setupClaude() {
     createSymlinks "${scriptPath}/claude" "${claudeDir}" "${backupDir}" 0 claudeFiles[@]
 }
 
+# Work account for `claude-work`: own .claude.json and Keychain login, the rest shared with ~/.claude
+setupClaudeWork() {
+    local workDir="${HOME}/.claude-work"
+    local item
+
+    mkdir -p "${workDir}"
+    for item in CLAUDE.md settings.json skills rules plugins projects history.jsonl; do
+        if [ ! -e "${workDir}/${item}" ] && [ ! -L "${workDir}/${item}" ]; then
+            ln -s "${HOME}/.claude/${item}" "${workDir}/${item}"
+        fi
+    done
+}
+
 setupServices() {
     local scriptPath
     scriptPath=$( cd "$( dirname "$0" )" && pwd )
@@ -206,6 +219,7 @@ setupVSCode
 setupSdkman
 setupEclipse
 setupClaude
+setupClaudeWork
 setupServices
 setupMusicIcon
 setupHandoff
