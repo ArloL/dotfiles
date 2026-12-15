@@ -1,0 +1,38 @@
+name: Check Dependabot config
+
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - .github/dependabot.yml
+    - .github/workflows/check-dependabot.yaml
+  pull_request:
+    branches:
+    - main
+    paths:
+    - .github/dependabot.yml
+    - .github/workflows/check-dependabot.yaml
+  workflow_dispatch:
+permissions: {}
+
+jobs:
+  check-jsonschema:
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install the latest version of uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+    - name: run check-jsonschema
+      env:
+        # renovate: datasource=pypi depName=check-jsonschema
+        CHECK_JSONSCHEMA_VERSION: 0.40.0
+      run: |
+        uvx --no-build "check-jsonschema@${CHECK_JSONSCHEMA_VERSION}" --builtin-schema vendor.dependabot .github/dependabot.yml
