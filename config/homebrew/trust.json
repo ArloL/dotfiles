@@ -6,7 +6,7 @@
     "meta/fb"
   ],
   "trustedformulae": [
-    "anomalyco/tap/opencode",
+    "anomalyco/tap/opencode-v2",
     "arlol/tap/chorito",
     "arlol/tap/drifty",
     "arlol/tap/git-dora-lead-time-calculator",
