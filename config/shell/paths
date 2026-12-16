@@ -74,10 +74,8 @@ if [ -d "/usr/local/share/android-sdk" ]; then
 fi
 
 # go
-if hash go 2>/dev/null; then
-    export GOPATH="${HOME}/Developer/go"
-    PATH="${PATH}:${GOPATH}/bin"
-    export PATH
+if [ -d "${HOME}/go/bin" ]; then
+    export PATH="${PATH}:${HOME}/go/bin"
 fi
 
 if [ -d "${HOME}/.dotnet" ]; then

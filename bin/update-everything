@@ -35,6 +35,11 @@ if hash mise 2>/dev/null; then
     mise prune --yes
 fi
 
+# Go creates ~/go on first use; hidden in Finder like ~/bin
+if hash chflags 2>/dev/null && [ -d ~/go ]; then
+    chflags hidden ~/go
+fi
+
 # gem
 if hash gem 2>/dev/null; then
     # jdx/ruby#80: precompiled rubies ship binstubs gem update refuses to overwrite (minitest)
