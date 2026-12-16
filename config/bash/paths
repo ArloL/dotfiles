@@ -1,9 +1,6 @@
 source "$XDG_CONFIG_HOME/shell/paths"
 
+# paths-interactive replaces the shims with `mise activate bash`
 if hash mise 2>/dev/null; then
-    if [ -n "$PS1" ]; then
-        eval "$(mise activate bash)"
-    else
-        eval "$(mise activate bash --shims)"
-    fi
+    eval "$(mise activate bash --shims)"
 fi
