@@ -8,6 +8,7 @@
         * Spell check: English (United States)
     * Downloads
         * Ask where to save each file before downloading: off
+        * Show downloads when they're done: off
 * Bookmarks Bar context menu
     * Show Bookmark Bar
         * Always Show
