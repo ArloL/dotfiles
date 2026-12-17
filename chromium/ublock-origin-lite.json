@@ -21,6 +21,19 @@
   },
   "customFilters": [
     [
+      "haegerconsulting.atlassian.net",
+      [
+        "[data-testid=\"atlassian-navigation.ui.conversation-assistant.app-navigation-ai-mate\"]",
+        "[data-testid=\"editor-primary-toolbar\"] > div:has([data-testid=\"editor-toolbar__ask-rovo-menu\"])",
+        "[data-testid=\"highlight-actions.ui.popup-target.popup-dialog.popup-wrapper.popup--container\"]",
+        "[data-testid=\"issue.views.issue-base.foundation.status.improve-issue\"]",
+        "[data-testid=\"layout-controller.ui.bottom-right-corner.container.styled-container\"]:has([data-testid^=\"rovo-button\"])",
+        "div[data-spotlight-target=\"rovo-ai-button\"]",
+        "div[data-vc=\"object-sidebar-wrapper\"]",
+        "span[data-testid=\"app-navigation-ai-mate\"]"
+      ]
+    ],
+    [
       "trello.com",
       [
         "#island-nav"
