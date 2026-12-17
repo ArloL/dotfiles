@@ -32,3 +32,7 @@
 
 * Install from <https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh>
 * Unpin from toolbar
+* Settings
+    * Restore from file: `chromium/ublock-origin-lite.json`
+* Custom filters
+    * Paste work filters from Firefox uBlock Origin → My filters

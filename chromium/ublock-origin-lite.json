@@ -1,0 +1,36 @@
+{
+  "version": "2026.1214.1444",
+  "rulesets": [
+    "+annoyances-cookies",
+    "+annoyances-overlays",
+    "+annoyances-social",
+    "+annoyances-widgets",
+    "+annoyances-others",
+    "+annoyances-notifications",
+    "+spa-1"
+  ],
+  "filteringModes": {
+    "none": [
+      "www.asket.com"
+    ],
+    "basic": [],
+    "optimal": [
+      "all-urls"
+    ],
+    "complete": []
+  },
+  "customFilters": [
+    [
+      "trello.com",
+      [
+        "#island-nav"
+      ]
+    ],
+    [
+      "www.youtube.com",
+      [
+        "a.ytp-suggestion-set"
+      ]
+    ]
+  ]
+}
