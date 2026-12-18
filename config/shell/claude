@@ -21,3 +21,6 @@ else
     alias ,c=_c
     _c() { claude ${1+"$*"}; }
 fi
+
+# The private account's config, even where mise sets CLAUDE_CONFIG_DIR.
+alias claude-private='env -u CLAUDE_CONFIG_DIR claude'
