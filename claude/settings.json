@@ -70,7 +70,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash ~/.config/claude/usage-session-start.sh",
+            "command": "python3 ~/.config/claude/claude_usage.py hook",
             "timeout": 10
           }
         ]
@@ -81,7 +81,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash ~/.config/claude/usage-turn-hook.sh",
+            "command": "python3 ~/.config/claude/claude_usage.py hook",
             "timeout": 10
           }
         ]
@@ -92,7 +92,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash ~/.config/claude/usage-turn-hook.sh",
+            "command": "python3 ~/.config/claude/claude_usage.py hook",
             "timeout": 10
           }
         ]
@@ -103,7 +103,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash ~/.config/claude/usage-turn-hook.sh",
+            "command": "python3 ~/.config/claude/claude_usage.py hook",
             "timeout": 10
           }
         ]

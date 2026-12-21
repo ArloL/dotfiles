@@ -1,0 +1,309 @@
+"""Usage-log tests. Run: python3 -m unittest discover -s config/claude/tests"""
+
+import gzip
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+from datetime import datetime, timezone
+
+TESTS = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.dirname(TESTS)
+SCRIPT = os.path.join(SRC, "claude_usage.py")
+FIX = os.path.join(TESTS, "fixtures")
+SAMPLE = os.path.join(SRC, "sample.json")
+NOW = 1797790000  # 2026-12-20T18:06:40Z
+H = 3600
+D = 86400
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = self.tmp.name
+        self.dir = os.path.join(self.t, "usage")
+        self.env = dict(os.environ, CLAUDE_USAGE_DIR=self.dir, CLAUDE_USAGE_NOW=str(NOW),
+                        CLAUDE_USAGE_MACHINE="testmac", CLAUDE_CONFIG_DIR=self.t)
+        self.env.pop("CLAUDE_ENV_FILE", None)
+        self.env.pop("CLAUDE_USAGE_SESSION", None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, args, stdin="", env=None):
+        return subprocess.run([sys.executable, SCRIPT] + args, input=stdin, capture_output=True,
+                              text=True, env=env or self.env)
+
+    def quiet(self, args, stdin="", env=None):
+        p = self.run_cli(args, stdin, env)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""), args)
+
+    def lines(self):
+        out = []
+        if not os.path.isdir(self.dir):
+            return out
+        for name in sorted(os.listdir(self.dir)):
+            path = os.path.join(self.dir, name)
+            if name.endswith(".jsonl.gz"):
+                text = gzip.open(path, "rt").read()
+            elif name.endswith(".jsonl"):
+                text = open(path).read()
+            else:
+                continue
+            out += [json.loads(l) for l in text.splitlines() if l]
+        return out
+
+    def kind(self, k):
+        return [l for l in self.lines() if l.get("kind") == k]
+
+
+class TurnTests(Base):
+    def stop(self, event, transcript, env=None):
+        self.quiet(["hook"], json.dumps({"hook_event_name": event, "session_id": "s1",
+                                         "transcript_path": transcript, "cwd": "/p"}), env)
+
+    def subagent(self, transcript):
+        self.quiet(["hook"], json.dumps({"hook_event_name": "SubagentStop", "session_id": "s1",
+                                         "transcript_path": "/nonexistent/main.jsonl", "agent_id": "ag1",
+                                         "agent_type": "Explore", "agent_transcript_path": transcript}))
+
+    def by_model(self, model):
+        return [l for l in self.kind("turn") if l["model"] == model]
+
+    def test_sums_and_dedupes(self):
+        self.stop("Stop", f"{FIX}/main.jsonl")
+        self.assertEqual(len(self.lines()), 2, "one line per model, C held back")
+        opus = self.by_model("claude-opus-5-5")[0]
+        self.assertEqual(
+            {k: opus.get(k) for k in ["in", "out", "thinking", "cache_read", "cache_w1h", "api_calls", "tools",
+                                      "web_search", "permission_mode", "session", "project", "branch", "effort", "t0"]},
+            {"in": 10, "out": 100, "thinking": 40, "cache_read": 1000, "cache_w1h": 50, "api_calls": 1,
+             "tools": {"Bash": 1}, "web_search": 1, "permission_mode": "auto", "session": "s1", "project": "/p",
+             "branch": "b", "effort": "high", "t0": "2026-12-20T10:00:00Z"})
+        self.assertEqual(
+            {k: opus.get(k) for k in ["v", "kind", "machine", "entrypoint", "cc_version", "requested_model",
+                                      "speed", "tier", "ts"]},
+            {"v": 1, "kind": "turn", "machine": "testmac", "entrypoint": "cli", "cc_version": "9.9.9",
+             "requested_model": "opus", "speed": "standard", "tier": "standard", "ts": "2026-12-20T10:00:01Z"})
+        self.assertFalse({"cache_w5m", "agent", "web_fetch"} & set(opus), "zero and missing values omitted")
+        self.assertEqual(self.by_model("claude-haiku-5-5")[0]["tools"], {"Read": 1})
+
+    def test_session_end_flushes(self):
+        self.stop("Stop", f"{FIX}/main.jsonl")
+        self.stop("SessionEnd", f"{FIX}/main.jsonl")
+        self.assertEqual(self.by_model("claude-opus-5-5")[-1]["out"], 7, "C logged on flush")
+        self.assertEqual(len(self.lines()), 3)
+
+    def test_second_run_only_new(self):
+        self.stop("Stop", f"{FIX}/main.jsonl")
+        self.stop("Stop", f"{FIX}/main.jsonl")
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_skips_sidechain_in_main(self):
+        self.stop("SessionEnd", f"{FIX}/main.jsonl")
+        self.assertFalse([l for l in self.lines() if l.get("in") == 999])
+
+    def test_partial_last_line(self):
+        m = f"{self.t}/m.jsonl"
+        open(m, "w").write(open(f"{FIX}/main.jsonl").read().rstrip("\n"))
+        self.stop("SessionEnd", m)
+        self.assertEqual(sum(l["out"] for l in self.by_model("claude-opus-5-5")), 100, "C incomplete, not read")
+        open(m, "a").write("\n")
+        self.stop("SessionEnd", m)
+        self.assertEqual(sum(l["out"] for l in self.by_model("claude-opus-5-5")), 107, "C read once complete")
+
+    def test_subagent_stop_uses_agent_transcript(self):
+        self.subagent(f"{FIX}/agent.jsonl")
+        l = self.lines()[0]
+        self.assertEqual({k: l.get(k) for k in ["session", "agent", "agent_type", "in", "out", "tools"]},
+                         {"session": "s1", "agent": "ag1", "agent_type": "Explore", "in": 3, "out": 30,
+                          "tools": {"Grep": 1}})
+
+    def test_survives_bad_input(self):
+        self.stop("Stop", f"{self.t}/missing.jsonl")
+        self.assertEqual(self.lines(), [])
+        m = f"{self.t}/m.jsonl"
+        open(m, "w").write("not json\n\n" + open(f"{FIX}/main.jsonl").read())
+        self.stop("Stop", m)
+        self.assertEqual(len(self.lines()), 2, "valid lines still logged")
+        self.stop("Stop", f"{FIX}/main.jsonl", dict(self.env, CLAUDE_USAGE_DIR="/dev/null/x"))
+        self.quiet(["hook"], "garbage")
+
+    def test_day_file_from_now(self):
+        self.stop("Stop", f"{FIX}/main.jsonl", dict(self.env, CLAUDE_USAGE_NOW="1797811200"))
+        self.assertTrue(os.path.isfile(f"{self.dir}/2026-12-21.jsonl"))
+
+
+class PctTests(Base):
+    def render(self, path):
+        self.quiet(["pct"], open(path).read())
+
+    def sample_with(self, fn):
+        d = json.load(open(SAMPLE))
+        fn(d)
+        p = f"{self.t}/s.json"
+        json.dump(d, open(p, "w"))
+        return p
+
+    def test_first_render(self):
+        self.render(SAMPLE)
+        self.assertEqual(self.lines(), [{"v": 1, "kind": "pct", "ts": "2026-12-20T18:06:40Z", "machine": "testmac",
+                                         "session": "abc123...", "h5": 23.5, "h5_resets": 1738425600,
+                                         "d7": 41.2, "d7_resets": 1738857600}])
+
+    def test_skips_unchanged(self):
+        self.render(SAMPLE)
+        self.render(SAMPLE)
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_writes_on_reset_change(self):
+        self.render(SAMPLE)
+        self.render(self.sample_with(lambda d: d["rate_limits"]["five_hour"].update(resets_at=1738443600)))
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_absent_rate_limits(self):
+        self.render(self.sample_with(lambda d: d.pop("rate_limits")))
+        self.assertEqual(self.lines(), [])
+
+    def test_statusline_output_unchanged(self):
+        p = subprocess.run(["bash", f"{SRC}/statusline-command.sh"], stdin=open(SAMPLE), capture_output=True,
+                           text=True, env=self.env)
+        self.assertEqual(p.stdout, "cw:8% 5h:24% 5hr:0h00m 7d:41%\n")
+        self.assertEqual(len(self.kind("pct")), 1, "statusline logs pct")
+
+
+class SessionStartTests(Base):
+    def start(self, env=None):
+        self.quiet(["hook"], json.dumps({"hook_event_name": "SessionStart", "session_id": "s1"}), env)
+
+    def test_exports_id(self):
+        envfile = f"{self.t}/env"
+        open(envfile, "w").write("export OTHER=1\n")
+        self.start(dict(self.env, CLAUDE_ENV_FILE=envfile))
+        self.assertEqual(open(envfile).read(), "export OTHER=1\nexport CLAUDE_USAGE_SESSION=s1\n")
+
+    def test_without_env_file(self):
+        self.start()
+
+    def test_gzips_days_older_than_8(self):
+        os.makedirs(self.dir)
+        for d in ["2026-12-11", "2026-12-12", "2026-12-19", "2026-12-20"]:
+            open(f"{self.dir}/{d}.jsonl", "w").write("{}\n")
+        self.start()
+        self.assertEqual(sorted(os.listdir(self.dir)),
+                         ["2026-12-11.jsonl.gz", "2026-12-12.jsonl", "2026-12-19.jsonl", "2026-12-20.jsonl"])
+        self.assertEqual(gzip.open(f"{self.dir}/2026-12-11.jsonl.gz", "rt").read(), "{}\n")
+
+    def test_leaves_existing_gz(self):
+        os.makedirs(self.dir)
+        p = f"{self.dir}/2026-12-01.jsonl.gz"
+        with gzip.open(p, "wt") as f:
+            f.write("{}\n")
+        before = zlib.crc32(open(p, "rb").read())
+        self.start()
+        self.assertEqual(zlib.crc32(open(p, "rb").read()), before)
+
+
+class ReportTests(Base):
+    def write(self, obj):
+        os.makedirs(self.dir, exist_ok=True)
+        with open(f"{self.dir}/2026-12-20.jsonl", "a") as f:
+            f.write(json.dumps(obj) + "\n")
+
+    def pct(self, off, h5, h5r, d7, d7r):
+        self.write({"v": 1, "kind": "pct", "ts": iso(NOW + off), "machine": "testmac",
+                    "h5": h5, "h5_resets": h5r, "d7": d7, "d7_resets": d7r})
+
+    def turn(self, off, session, model, tin, tout):
+        self.write({"v": 1, "kind": "turn", "ts": iso(NOW + off), "machine": "testmac", "session": session,
+                    "model": model, "in": tin, "out": tout})
+
+    def report(self):
+        p = self.run_cli(["--json", "--session", "s1"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_go_under_cap(self):
+        self.pct(-H, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        r = self.report()
+        h5, d7 = r["windows"]["h5"], r["windows"]["d7"]
+        self.assertEqual([r["verdict"], h5["burn_60m"], h5["burn_30m"], h5["cap"], d7["cap"]], ["go", 2, 4, 96, 92.5])
+
+    def test_slow_down(self):
+        self.pct(-H, 40, NOW + 3 * H, 50, NOW + 5 * D)
+        self.pct(0, 60, NOW + 3 * H, 50, NOW + 5 * D)
+        r = self.report()
+        self.assertEqual([r["verdict"], r["windows"]["h5"]["projected"]], ["slow down", 120])
+
+    def test_wait_soon(self):
+        self.pct(-H, 80, NOW + 2 * H, 50, NOW + 5 * D)
+        self.pct(0, 95, NOW + 2 * H, 50, NOW + 5 * D)
+        r = self.report()
+        self.assertEqual([r["verdict"], r["until"]], ["wait", NOW + 1800])
+
+    def test_wait_cap_catches_up(self):
+        self.pct(0, 10, NOW + 3 * H, 96, NOW + 3 * D)
+        d7 = self.report()["windows"]["d7"]
+        self.assertEqual([d7["verdict"], d7["cap"], d7["until"]], ["wait", 95.5, NOW + D])
+
+    def test_d7_wait_beats_h5_go(self):
+        self.pct(-H, 8, NOW + 3 * H, 96, NOW + 3 * D)
+        self.pct(0, 10, NOW + 3 * H, 96, NOW + 3 * D)
+        r = self.report()
+        self.assertEqual([r["windows"]["h5"]["verdict"], r["verdict"], r["until"]], ["go", "wait", NOW + D])
+
+    def test_reset_in_span(self):
+        self.pct(-3000, 80, NOW - 600, 50, NOW + 5 * D)
+        self.pct(-1200, 3, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 5, NOW + 4 * H, 50, NOW + 5 * D)
+        h5 = self.report()["windows"]["h5"]
+        self.assertEqual([h5["burn_30m"], h5["burn_60m"]], [6, 6])
+
+    def test_window_past_reset(self):
+        self.pct(-600, 50, NOW - 60, 50, NOW + 5 * D)
+        h5 = self.report()["windows"]["h5"]
+        self.assertEqual([h5["pct"], h5["verdict"], "resets" in h5], [0, "go", False])
+
+    def test_no_data(self):
+        r = self.report()
+        self.assertEqual([r["verdict"], "k" in r], ["go", False])
+        p = self.run_cli([])
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_self_share(self):
+        r5, start = NOW + 3 * H, 1797789600 - 6 * H  # 12:00Z
+        for h in range(7):
+            self.pct(start + h * H - NOW, 10 + h, r5, 50, NOW + 5 * D)
+        for h in range(6):
+            self.turn(start + h * H + 1800 - NOW, "other", "claude-opus-5-5", 1000, 0)
+        self.pct(-60, 20, r5, 50, NOW + 5 * D)
+        self.turn(-300, "s1", "claude-opus-5-5", 2000, 0)
+        r = self.report()
+        h5 = r["windows"]["h5"]
+        self.assertEqual([r["k"], h5["burn_60m"], h5["self_per_h"], h5["others_per_h"]], [0.001, 5, 2, 3])
+
+    def test_appends_advice(self):
+        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        self.report()
+        self.assertEqual([(a["session"], a["verdict"]) for a in self.kind("advice")], [("s1", "go")])
+
+    def test_text_output(self):
+        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        p = self.run_cli(["--session", "s1"])
+        self.assertEqual(p.stdout.splitlines()[-1], "verdict: go")
+
+    def test_wrapper_runs(self):
+        p = subprocess.run(["sh", f"{SRC}/claude-usage", "--json"], capture_output=True, text=True, env=self.env)
+        self.assertEqual((p.returncode, json.loads(p.stdout)["verdict"]), (0, "go"))
+
+
+if __name__ == "__main__":
+    unittest.main()

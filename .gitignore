@@ -17,3 +17,5 @@
 sftp-config.json
 
 .project
+
+__pycache__/
