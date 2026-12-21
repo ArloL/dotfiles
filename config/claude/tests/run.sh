@@ -147,6 +147,40 @@ test_statusline_output_unchanged() {
   assert_eq 1 "$(CLAUDE_USAGE_DIR=$T/usage line_count)" "statusline logs pct"
 }
 
+# --- Task 3: session start ---
+
+session_start() { jq -n --arg s "$1" '{hook_event_name:"SessionStart", session_id:$s}' | run_quiet usage-session-start.sh; }
+
+test_session_start_exports_id() {
+  export CLAUDE_ENV_FILE=$T/env
+  echo 'export OTHER=1' > "$CLAUDE_ENV_FILE"
+  session_start s1
+  assert_eq $'export OTHER=1\nexport CLAUDE_USAGE_SESSION=s1' "$(cat "$CLAUDE_ENV_FILE")" env
+}
+
+test_session_start_without_env_file() {
+  unset CLAUDE_ENV_FILE
+  session_start s1
+}
+
+test_session_start_gzips_days_older_than_8() {
+  mkdir -p "$CLAUDE_USAGE_DIR"
+  for d in 2026-12-11 2026-12-12 2026-12-19 2026-12-20; do echo '{}' > "$CLAUDE_USAGE_DIR/$d.jsonl"; done
+  session_start s1
+  assert_eq "2026-12-11.jsonl.gz 2026-12-12.jsonl 2026-12-19.jsonl 2026-12-20.jsonl" \
+    "$(cd "$CLAUDE_USAGE_DIR" && ls | sort | tr '\n' ' ' | sed 's/ $//')" gzip
+  assert_eq '{}' "$(gzip -dc "$CLAUDE_USAGE_DIR/2026-12-11.jsonl.gz")" "gz content"
+}
+
+test_session_start_leaves_existing_gz() {
+  mkdir -p "$CLAUDE_USAGE_DIR"
+  echo '{}' | gzip > "$CLAUDE_USAGE_DIR/2026-12-01.jsonl.gz"
+  local before
+  before=$(cksum < "$CLAUDE_USAGE_DIR/2026-12-01.jsonl.gz")
+  session_start s1
+  assert_eq "$before" "$(cksum < "$CLAUDE_USAGE_DIR/2026-12-01.jsonl.gz")" untouched
+}
+
 # --- runner ---
 
 for name in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "${1:-}"); do

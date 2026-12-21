@@ -65,6 +65,15 @@
             "statusMessage": "Syncing auto-memory directory"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.config/claude/usage-session-start.sh",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
