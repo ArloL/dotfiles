@@ -1,0 +1,34 @@
+name: Check Claude usage log
+
+on:
+  push:
+    branches:
+    - main
+    paths:
+    - config/claude/**
+    - .github/workflows/check-claude-usage.yaml
+  pull_request:
+    branches:
+    - main
+    paths:
+    - config/claude/**
+    - .github/workflows/check-claude-usage.yaml
+  workflow_dispatch:
+permissions: {}
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os:
+        - ubuntu-latest
+        - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - run: bash config/claude/tests/run.sh
