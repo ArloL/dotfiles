@@ -1,5 +1,5 @@
 [tools]
-aws = { version = "2.43.7", symlink_bins = "true" }
+aws = { version = "2.44.0", symlink_bins = "true" }
 azure = { version = "2.94.1", dependency_prereleases = "allow", with = ["pip"], uvx_args = "--python 3.13" }
 "github:ArloL/drifty" = "2612.0.133"
 "github:Arlol/chorito" = "2612.0.134"
