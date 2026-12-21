@@ -181,6 +181,89 @@ test_session_start_leaves_existing_gz() {
   assert_eq "$before" "$(cksum < "$CLAUDE_USAGE_DIR/2026-12-01.jsonl.gz")" untouched
 }
 
+# --- Task 4: claude-usage ---
+
+NOW=1797790000
+H=3600
+D=86400
+write_line() { mkdir -p "$CLAUDE_USAGE_DIR"; echo "$1" >> "$CLAUDE_USAGE_DIR/2026-12-20.jsonl"; }
+pct_line() { # OFFSET H5 H5_RESETS D7 D7_RESETS
+  write_line "$(jq -nc --argjson t $((NOW + $1)) --argjson h5 "$2" --argjson h5r "$3" --argjson d7 "$4" --argjson d7r "$5" \
+    '{v:1,kind:"pct",ts:($t|todate),machine:"testmac",h5:$h5,h5_resets:$h5r,d7:$d7,d7_resets:$d7r}')"
+}
+turn_line() { # OFFSET SESSION MODEL IN OUT
+  write_line "$(jq -nc --argjson t $((NOW + $1)) --arg s "$2" --arg m "$3" --argjson in "$4" --argjson out "$5" \
+    '{v:1,kind:"turn",ts:($t|todate),machine:"testmac",session:$s,model:$m,in:$in,out:$out}')"
+}
+report() { bash "$SRC/claude-usage" --json --session s1 "$@"; }
+q() { report | jq -c "$1"; }
+
+test_report_go_under_cap() {
+  pct_line -$H 20 $((NOW + 4*H)) 50 $((NOW + 5*D))
+  pct_line 0 22 $((NOW + 4*H)) 50 $((NOW + 5*D))
+  assert_eq '["go",2,4,96,92.5]' "$(q '[.verdict,.windows.h5.burn_60m,.windows.h5.burn_30m,.windows.h5.cap,.windows.d7.cap]')" go
+}
+
+test_report_slow_down() {
+  pct_line -$H 40 $((NOW + 3*H)) 50 $((NOW + 5*D))
+  pct_line 0 60 $((NOW + 3*H)) 50 $((NOW + 5*D))
+  assert_eq '["slow down",120]' "$(q '[.verdict,.windows.h5.projected]')" slow
+}
+
+test_report_wait_soon() {
+  pct_line -$H 80 $((NOW + 2*H)) 50 $((NOW + 5*D))
+  pct_line 0 95 $((NOW + 2*H)) 50 $((NOW + 5*D))
+  assert_eq "[\"wait\",$((NOW + 1800))]" "$(q '[.verdict,.until]')" "wait 30 min"
+}
+
+test_report_wait_cap_catches_up() {
+  pct_line 0 10 $((NOW + 3*H)) 96 $((NOW + 3*D))
+  assert_eq "[\"wait\",95.5,$((NOW + D))]" "$(q '[.windows.d7.verdict,.windows.d7.cap,.windows.d7.until]')" "d7 wait"
+}
+
+test_report_d7_wait_beats_h5_go() {
+  pct_line -$H 8 $((NOW + 3*H)) 96 $((NOW + 3*D))
+  pct_line 0 10 $((NOW + 3*H)) 96 $((NOW + 3*D))
+  assert_eq "[\"go\",\"wait\",$((NOW + D))]" "$(q '[.windows.h5.verdict,.verdict,.until]')" overall
+}
+
+test_report_reset_in_span() {
+  pct_line -3000 80 $((NOW - 600)) 50 $((NOW + 5*D))
+  pct_line -1200 3 $((NOW + 4*H)) 50 $((NOW + 5*D))
+  pct_line 0 5 $((NOW + 4*H)) 50 $((NOW + 5*D))
+  assert_eq '[6,6]' "$(q '[.windows.h5.burn_30m,.windows.h5.burn_60m]')" "post-reset only"
+}
+
+test_report_window_past_reset() {
+  pct_line -600 50 $((NOW - 60)) 50 $((NOW + 5*D))
+  assert_eq '[0,"go",false]' "$(q '[.windows.h5.pct,.windows.h5.verdict,(.windows.h5|has("resets"))]')" past
+}
+
+test_report_no_data() {
+  assert_eq '["go",false]' "$(q '[.verdict,has("k")]')" empty
+  assert_eq 0 "$(bash "$SRC/claude-usage" >/dev/null; echo $?)" "text exit"
+}
+
+test_report_self_share() {
+  local h r=$((NOW + 3*H)) start=$((1797789600 - 6*H))   # 12:00Z
+  for h in 0 1 2 3 4 5 6; do pct_line $((start + h*H - NOW)) $((10 + h)) $r 50 $((NOW + 5*D)); done
+  for h in 0 1 2 3 4 5; do turn_line $((start + h*H + 1800 - NOW)) other claude-opus-5-5 1000 0; done
+  pct_line -60 20 $r 50 $((NOW + 5*D))
+  turn_line -300 s1 claude-opus-5-5 2000 0
+  assert_eq '[0.001,5,2,3]' "$(q '[.k,.windows.h5.burn_60m,.windows.h5.self_per_h,.windows.h5.others_per_h]')" share
+}
+
+test_report_appends_advice() {
+  pct_line 0 22 $((NOW + 4*H)) 50 $((NOW + 5*D))
+  report >/dev/null
+  assert_eq '["s1","go"]' "$(day_lines | jq -c 'select(.kind=="advice") | [.session,.verdict]')" advice
+}
+
+test_report_text_output() {
+  pct_line 0 22 $((NOW + 4*H)) 50 $((NOW + 5*D))
+  assert_eq "verdict: go" "$(bash "$SRC/claude-usage" --session s1 | tail -1)" text
+}
+
 # --- runner ---
 
 for name in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "${1:-}"); do
