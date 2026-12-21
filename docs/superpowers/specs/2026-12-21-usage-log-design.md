@@ -104,7 +104,14 @@ Reports:
 - Projected time to 100% for each window versus its reset
 - Verdict: `go`, `slow down`, or `wait until <local time>`; the stricter of the 5h and 7d results wins
 
-Converting units to percent: estimate `k` (% per unit) from past hours on this machine as a lower envelope (hours where local usage explains the most movement), since other machines and claude.ai only add movement. Exact thresholds for `slow down`/`wait` are the builder's call; tune them to avoid false `wait`s.
+Cap: agents may use a window up to `100% − reserve`, where the reserve shrinks as the reset nears (Arlo's decision):
+
+- 7d: 1.5% per day left until reset (Friday ≈ 95.5%, Saturday ≈ 97%, Sunday ≈ 98.5%)
+- 5h: 1% per hour left (95% at window start, 99% in the last hour)
+
+Verdicts compare the projected percentage at reset against the cap: `go` if it stays under, `slow down` if it crosses but the cap isn't reached within the next hour, `wait until <reset>` if the cap is already reached or will be within the hour (thresholds within this are the builder's call). The 1.5% may later be replaced by the measured "others" share per day.
+
+Converting units to percent: estimate `k` (% per unit) from past hours on this machine as a lower envelope (hours where local usage explains the most movement), since other machines and claude.ai only add movement. A false `wait` stalls unattended work until the reset, so err towards `go`.
 
 ## Changes
 
@@ -112,19 +119,16 @@ Converting units to percent: estimate `k` (% per unit) from past hours on this m
 - New hook script under `config/claude/` for `Stop` and `SubagentStop`, registered in `claude/settings.json`
 - `SessionStart`: gzip old day files (extend an existing hook or add one)
 - New `bin/claude-usage`
+- On `wait`, the agent pauses by itself (Arlo's decision): it sends a push notification saying why and until when, schedules a wake-up at the reset with the session's scheduling tool, then re-runs `claude-usage` and carries on. The `AGENTS.md` rule states this
 - `claude/AGENTS.md`: replace the `statusline-latest.json` bullet with "run `claude-usage` before sizing work and follow its verdict; if it isn't installed, read the snapshot as before". Linux installs link this file too, cloud sessions currently don't load it
 - Subagents don't run `claude-usage`: the parent session decides, and subagent usage counts toward the parent's share (my call)
-
-## Open (for Arlo)
-
-- What an agent does on `wait`: pause and resume itself at the reset (proposed, with a phone ping), or stop and report
-- Reserve: aim for 100% at reset, or cap at 90% for 7d and 95% for 5h (proposed)
 
 ## Left to the builder
 
 - Hook input field names for subagent transcript path and agent type, and where subagent transcripts live
 - Price table for cost-weighted units (put it in one place in `claude-usage`)
-- Verdict thresholds and the `k` estimation details
+- The `k` estimation details
+- Which scheduling tool to use for the wake-up on a Mac session, and confirming push notifications reach the phone
 - Test fixtures: a sample transcript chunk with streamed duplicates, a subagent run, a day boundary
 
 ## Later
