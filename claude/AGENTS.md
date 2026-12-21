@@ -1,13 +1,12 @@
-* be concise
-* ruthlessly cut comments and explanations to the bare essentials
-* Prefer CLI long options (--silent) over short options (-s) when they are also macOS compatible. For example `mkdir -p` and `rm -f` must be short.
-* Instead of load-bearing, use required, crucial or essential
-* Split commands I'm meant to paste across short lines ending in `\`: copying from the terminal view keeps its hard wraps, which breaks long lines
-* After creating a GitHub repo, subscribe to it: `gh api --method PUT repos/OWNER/REPO/subscription --field subscribed=true --field ignored=false` — GitHub dropped auto-watch on 2025-05-18, so new repos are otherwise silently unwatched
-* A tool I name in passing ("xz or something") is an example, not a choice: measure the candidates, pick the best, say why in a line
-* Anything left running in the background (a dispatched CI run, a detached process) gets a watcher in the same message: it watches the thing itself, not a proxy for it, and wakes you on the first failed or cancelled job, on the end, past its expected time, and when its own polls keep failing; report what it finds at once. A watcher with only a deadline is blind: a CI job that never got a runner and a session killed by one rejected push both went unseen until I said so
-* My usage budget is in `${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-latest.json` (the statusline script rewrites it on every render): read `rate_limits.five_hour` and `.seven_day` (`used_percentage`, `resets_at` as epoch seconds) and `cost.total_cost_usd` before sizing work, instead of saying you can't see it
-* When a script parses `gh` output, never merge stderr into it (`2>&1`): `gh` prints hints on stderr (e.g. after `gh pr create`/`view`), which corrupt the parsed value. Capture stdout only and treat any unexpected value as an error, not as a state
-* The Bash tool runs zsh, which does not word-split unquoted variables: `cmd $list` passes the whole list as one argument, and a scan or loop over it silently finds nothing. Use an array, `${=list}`, or `xargs`, and sanity-check that a surprising empty result actually saw its inputs
-* zsh reserves names a script would use: `status`, `ARGC`, `LINENO`, `PPID` and `HISTCMD` are read-only, so assigning one kills the script (a CI watcher died on `status=…` and looked like a failed deploy). `path` is tied to `PATH` and `argv` to the positional parameters, so assigning those breaks the script silently. Name variables `run_state`, `dirs`, `args` instead
-* Never hit a rate limit. Before any scripted request loop (curl, `xargs -P`, `fetch` in the browser): run it sequentially, at least 3 s apart per host and 10 s or more for search or API endpoints. Prefer one listing (sitemap, index) over many queries and cache responses to disk. Watch `Retry-After` and `X-RateLimit-*`, and stop the loop at the first 429. Take the most care on my logged-in accounts: a ban hits me
+* be concise; cut comments and explanations to the bare essentials
+* Prefer CLI long options (`--silent`) where macOS supports them; `mkdir -p` and `rm -f` must be short
+* Say required, crucial or essential, not load-bearing
+* Split commands I'm meant to paste across short lines ending in `\`: the terminal's hard wraps break long ones
+* After creating a GitHub repo, subscribe to it (GitHub no longer auto-watches): `gh api --method PUT repos/OWNER/REPO/subscription --field subscribed=true --field ignored=false`
+* A tool I name in passing ("xz or something") is an example: measure the candidates, pick the best, say why in a line
+* Anything left running in the background (CI run, detached process) gets a watcher in the same message. It watches the thing itself, not a proxy, and wakes you on the first failed or cancelled job, the end, an overrun, or its own polls failing; report at once. A deadline alone missed a CI job that never got a runner
+* Before sizing work, read my usage budget: `rate_limits` and `cost` in `${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-latest.json`
+* Parsing `gh` output: stdout only, never `2>&1` (its stderr hints corrupt the value). An unexpected value is an error, not a state
+* The Bash tool runs zsh: unquoted `$list` stays one word, so a command or loop over it silently finds nothing. Use an array, `${=list}` or `xargs`, and double-check empty results
+* zsh: never assign `status`, `ARGC`, `LINENO`, `PPID`, `HISTCMD` (read-only, kills the script) or `path`, `argv` (silently breaks `PATH`/arguments); use `run_state`, `dirs`, `args`
+* Never hit a rate limit: run scripted request loops (curl, `xargs -P`, browser `fetch`) sequentially, at least 3 s apart per host, 10 s for search or API endpoints. Prefer one listing (sitemap, index), cache to disk, watch `Retry-After` and `X-RateLimit-*`, stop at the first 429. Most care on my logged-in accounts: a ban hits me
