@@ -1,6 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "cleanupPeriodDays": 7300,
+  "disableArtifact": true,
   "env": {
     "CLAUDE_CODE_DISABLE_MOUSE_CLICKS": "1"
   },
@@ -12,7 +13,11 @@
     "allow": [
       "Bash(git push --force-with-lease:*)"
     ],
-    "defaultMode": "auto"
+    "defaultMode": "auto",
+    "deny": [
+      "ScheduleWakeup",
+      "ReportFindings"
+    ]
   },
   "model": "opus[1m]",
   "deniedMcpServers": [
@@ -24,6 +29,9 @@
     },
     {
       "serverUrl": "https://drivemcp.googleapis.com/*"
+    },
+    {
+      "serverName": "computer-use"
     }
   ],
   "hooks": {
@@ -112,5 +120,29 @@
   "wheelScrollAccelerationEnabled": false,
   "remoteControlAtStartup": true,
   "agentPushNotifEnabled": true,
-  "voiceEnabled": false
+  "voiceEnabled": false,
+  "disableWorkflows": true,
+  "skillOverrides": {
+    "simplify": "user-invocable-only",
+    "fewer-permission-prompts": "user-invocable-only",
+    "claude-approvals": "user-invocable-only",
+    "eval-builder": "user-invocable-only",
+    "init": "user-invocable-only",
+    "security-review": "user-invocable-only",
+    "keybindings-help": "user-invocable-only",
+    "anthropic-skills:iphone-widget-builder": "off",
+    "anthropic-skills:android-widget-builder": "off",
+    "anthropic-skills:built-in-browser": "off",
+    "anthropic-skills:computer-use": "off",
+    "anthropic-skills:docs": "off",
+    "code-review": "name-only",
+    "claude-api": "name-only",
+    "anthropic-skills:docx": "name-only",
+    "anthropic-skills:xlsx": "name-only",
+    "anthropic-skills:pptx": "name-only",
+    "anthropic-skills:pdf": "name-only",
+    "anthropic-skills:deep-research": "name-only",
+    "anthropic-skills:skill-creator": "name-only"
+  },
+  "disableClaudeAiConnectors": true
 }
