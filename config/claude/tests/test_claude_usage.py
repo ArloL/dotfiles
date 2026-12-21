@@ -126,6 +126,13 @@ class TurnTests(Base):
                          {"session": "s1", "agent": "ag1", "agent_type": "Explore", "in": 3, "out": 30,
                           "tools": {"Grep": 1}})
 
+    def test_bad_offset_file_does_not_block(self):
+        os.makedirs(f"{self.dir}/.offsets")
+        open(f"{self.dir}/.offsets/main", "w").write("garbage")
+        self.stop("Stop", f"{FIX}/main.jsonl")
+        self.assertEqual(len(self.lines()), 2)
+        self.assertEqual(sorted(os.listdir(f"{self.dir}/.offsets")), ["main"], "no temp files left")
+
     def test_survives_bad_input(self):
         self.stop("Stop", f"{self.t}/missing.jsonl")
         self.assertEqual(self.lines(), [])
@@ -168,6 +175,13 @@ class PctTests(Base):
         self.render(self.sample_with(lambda d: d["rate_limits"]["five_hour"].update(resets_at=1738443600)))
         self.assertEqual(len(self.lines()), 2)
 
+    def test_heartbeat_after_10_min(self):
+        self.render(SAMPLE)
+        self.quiet(["pct"], open(SAMPLE).read(), dict(self.env, CLAUDE_USAGE_NOW=str(NOW + 300)))
+        self.assertEqual(len(self.lines()), 1, "unchanged within 10 min")
+        self.quiet(["pct"], open(SAMPLE).read(), dict(self.env, CLAUDE_USAGE_NOW=str(NOW + 600)))
+        self.assertEqual(len(self.lines()), 2, "heartbeat after 10 min")
+
     def test_absent_rate_limits(self):
         self.render(self.sample_with(lambda d: d.pop("rate_limits")))
         self.assertEqual(self.lines(), [])
@@ -181,13 +195,14 @@ class PctTests(Base):
 
 class SessionStartTests(Base):
     def start(self, env=None):
-        self.quiet(["hook"], json.dumps({"hook_event_name": "SessionStart", "session_id": "s1"}), env)
+        self.quiet(["hook"], json.dumps({"hook_event_name": "SessionStart", "session_id": "s1",
+                                         "transcript_path": "/my dir/s1.jsonl"}), env)
 
     def test_exports_id(self):
         envfile = f"{self.t}/env"
         open(envfile, "w").write("export OTHER=1\n")
         self.start(dict(self.env, CLAUDE_ENV_FILE=envfile))
-        self.assertEqual(open(envfile).read(), "export OTHER=1\nexport CLAUDE_USAGE_SESSION=s1\n")
+        self.assertEqual(open(envfile).read(), "export OTHER=1\nexport CLAUDE_USAGE_SESSION=s1\nexport CLAUDE_USAGE_TRANSCRIPT='/my dir/s1.jsonl'\n")
 
     def test_without_env_file(self):
         self.start()
@@ -221,9 +236,17 @@ class ReportTests(Base):
         self.write({"v": 1, "kind": "pct", "ts": iso(NOW + off), "machine": "testmac",
                     "h5": h5, "h5_resets": h5r, "d7": d7, "d7_resets": d7r})
 
-    def turn(self, off, session, model, tin, tout):
+    def turn(self, off, session, model, tin, tout, t0_off=None):
         self.write({"v": 1, "kind": "turn", "ts": iso(NOW + off), "machine": "testmac", "session": session,
-                    "model": model, "in": tin, "out": tout})
+                    "model": model, "in": tin, "out": tout, "t0": iso(NOW + (off if t0_off is None else t0_off))})
+
+    def history(self):
+        """Six whole hours calibrating k to 0.001 % per unit; h5 at 16 at 18:00Z, reset in 3h."""
+        start = 1797789600 - 6 * H
+        for h in range(7):
+            self.pct(start + h * H - NOW, 10 + h, NOW + 3 * H, 50, NOW + 5 * D)
+        for h in range(6):
+            self.turn(start + h * H + 1800 - NOW, "other", "claude-opus-5-5", 1000, 0)
 
     def report(self):
         p = self.run_cli(["--json", "--session", "s1"])
@@ -235,7 +258,7 @@ class ReportTests(Base):
         self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
         r = self.report()
         h5, d7 = r["windows"]["h5"], r["windows"]["d7"]
-        self.assertEqual([r["verdict"], h5["burn_60m"], h5["burn_30m"], h5["cap"], d7["cap"]], ["go", 2, 4, 96, 92.5])
+        self.assertEqual([r["verdict"], h5["burn_60m"], h5["burn_30m"], h5["cap"], d7["cap"]], ["go", 2, 2, 96, 92.5])
 
     def test_slow_down(self):
         self.pct(-H, 40, NOW + 3 * H, 50, NOW + 5 * D)
@@ -288,7 +311,48 @@ class ReportTests(Base):
         self.turn(-300, "s1", "claude-opus-5-5", 2000, 0)
         r = self.report()
         h5 = r["windows"]["h5"]
-        self.assertEqual([r["k"], h5["burn_60m"], h5["self_per_h"], h5["others_per_h"]], [0.001, 5, 2, 3])
+        self.assertEqual([r["k"], h5["burn_60m"], h5["self_per_h"], h5["others_per_h"]], [0.001, 4.5, 2, 2.5])
+
+    def test_burn_spans_unobserved_gap(self):
+        self.pct(-3 * H, 10, NOW + 2 * H, 50, NOW + 5 * D)
+        self.pct(0, 70, NOW + 2 * H, 50, NOW + 5 * D)
+        r = self.report()
+        self.assertEqual([r["windows"]["h5"]["burn_60m"], r["verdict"]], [20, "slow down"])
+
+    def test_burn_ignores_stale_low_render(self):
+        self.pct(-2400, 58, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-1200, 60, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-600, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 62, NOW + 4 * H, 50, NOW + 5 * D)
+        h5 = self.report()["windows"]["h5"]
+        self.assertEqual([h5["pct"], h5["burn_30m"]], [62, 6])
+
+    def test_stale_low_latest_render(self):
+        self.pct(-1200, 60, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.assertEqual(self.report()["windows"]["h5"]["pct"], 60)
+
+    def test_self_spreads_long_turn(self):
+        self.history()
+        self.turn(0, "s1", "claude-opus-5-5", 3000, 0, t0_off=-2 * H)
+        r = self.report()
+        self.assertEqual(r["windows"]["h5"]["self_per_h"], round(1500 * r["k"], 2), "half the turn in the last hour")
+
+    def test_self_includes_unlogged_tail(self):
+        self.history()
+        tr = f"{self.t}/s1.jsonl"
+        msg = {"type": "assistant", "sessionId": "s1", "timestamp": iso(NOW - 300) + "",
+               "message": {"id": "X", "model": "claude-opus-5-5", "content": [], "usage": {"input_tokens": 1000}}}
+        open(tr, "w").write(json.dumps(msg) + "\n")
+        self.env["CLAUDE_USAGE_TRANSCRIPT"] = tr
+        self.assertEqual(self.report()["windows"]["h5"]["self_per_h"], 1)
+        self.assertEqual(self.kind("turn") and [t for t in self.kind("turn") if t["session"] == "s1"], [],
+                         "tail is read, not logged")
+
+    def test_text_shows_weekday_for_tomorrow(self):
+        self.pct(0, 22, NOW + 8 * H, 50, NOW + 5 * D)
+        p = self.run_cli(["--session", "s1"], env=dict(self.env, TZ="UTC"))
+        self.assertIn("resets Mon 02:06", p.stdout)
 
     def test_appends_advice(self):
         self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)

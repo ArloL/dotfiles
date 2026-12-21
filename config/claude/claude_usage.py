@@ -8,10 +8,12 @@
 Overrides: CLAUDE_USAGE_DIR, CLAUDE_USAGE_NOW, CLAUDE_USAGE_MACHINE. Standard library only, Python 3.9+.
 """
 
+import bisect
 import gzip
 import json
 import math
 import os
+import shlex
 import socket
 import sys
 import time
@@ -21,6 +23,8 @@ from datetime import datetime, timezone
 HOUR = 3600
 DAY = 86400
 KEEP_DAYS = 8
+# Log an unchanged percentage this often, so gaps in observation are visible
+PCT_HEARTBEAT = 600
 # Reserve per second until reset: 1% per hour (5h), 1.5% per day (7d)
 WINDOWS = {"h5": ("h5_resets", 1 / HOUR), "d7": ("d7_resets", 1.5 / DAY)}
 # Units: tokens weighted by list price relative to Opus input tokens
@@ -175,6 +179,25 @@ def extract_turns(raw_lines, agent_type, flush):
     return consume, turns
 
 
+def offset_file(transcript):
+    return os.path.join(log_dir(), ".offsets", os.path.basename(transcript).rsplit(".jsonl", 1)[0])
+
+
+def unread_lines(transcript):
+    """(offset, complete lines after it); an unterminated last line is still being written."""
+    try:
+        offset = int(open(offset_file(transcript)).read().strip())
+    except (OSError, ValueError):
+        offset = 0
+    with open(transcript, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return offset, []
+    return offset, [r.decode("utf-8", "surrogateescape") for r in data[:end + 1].split(b"\n")[:-1]]
+
+
 def log_turns(payload):
     event = payload.get("hook_event_name")
     agent_type = None
@@ -189,26 +212,18 @@ def log_turns(payload):
 
     state_dir = os.path.join(log_dir(), ".offsets")
     os.makedirs(state_dir, exist_ok=True)
-    state = os.path.join(state_dir, os.path.basename(transcript).rsplit(".jsonl", 1)[0])
-    try:
-        offset = int(open(state).read().strip())
-    except (OSError, ValueError):
-        offset = 0
-
-    with open(transcript, "rb") as f:
-        f.seek(offset)
-        data = f.read()
-    end = data.rfind(b"\n")
-    if end < 0:
+    state = offset_file(transcript)
+    offset, raw = unread_lines(transcript)
+    if not raw:
         return
-    raw = data[:end + 1].split(b"\n")[:-1]
-
-    consume, turns = extract_turns([r.decode("utf-8", "replace") for r in raw], agent_type, flush)
+    consume, turns = extract_turns(raw, agent_type, flush)
     for t in turns:
         append(t)
-    consumed = sum(len(r) + 1 for r in raw[:consume])
-    with open(state, "w") as f:
+    consumed = sum(len(r.encode("utf-8", "surrogateescape")) + 1 for r in raw[:consume])
+    tmp = "%s.%d.tmp" % (state, os.getpid())
+    with open(tmp, "w") as f:
         f.write(str(offset + consumed))
+    os.replace(tmp, state)
 
 
 # --- session start ---
@@ -218,7 +233,9 @@ def session_start(payload):
     session = payload.get("session_id")
     if env_file and session:
         with open(env_file, "a") as f:
-            f.write("export CLAUDE_USAGE_SESSION=%s\n" % session)
+            f.write("export CLAUDE_USAGE_SESSION=%s\n" % shlex.quote(session))
+            if payload.get("transcript_path"):
+                f.write("export CLAUDE_USAGE_TRANSCRIPT=%s\n" % shlex.quote(payload["transcript_path"]))
     cutoff = day(now() - KEEP_DAYS * DAY)
     d = log_dir()
     if not os.path.isdir(d):
@@ -244,16 +261,17 @@ def log_pct(status):
     key = " ".join("" if v is None else str(v) for v in values)
     state = os.path.join(log_dir(), ".last-pct")
     try:
-        if open(state).read().strip() == key:
+        last_key, last_t = open(state).read().rstrip("\n").rsplit("\t", 1)
+        if last_key == key and now() - int(last_t) < PCT_HEARTBEAT:
             return
-    except OSError:
+    except (OSError, ValueError):
         pass
     append({k: v for k, v in {
         "v": 1, "kind": "pct", "ts": iso(now()), "machine": machine(), "session": status.get("session_id"),
         "h5": values[0], "h5_resets": values[1], "d7": values[2], "d7_resets": values[3],
     }.items() if v is not None})
     with open(state, "w") as f:
-        f.write(key)
+        f.write("%s\t%d" % (key, now()))
 
 
 # --- report ---
@@ -268,27 +286,57 @@ def r2(x):
     return None if x is None else round(x, 2)
 
 
-def value_at(samples, t):
-    found = None
-    for s in samples:
-        if s["t"] <= t:
-            found = s
-    return found
+def units_between(turn, a, b):
+    """A turn's units spread evenly over [t0, ts], the part falling in [a, b)."""
+    t0, t1 = turn["t0"], turn["t"]
+    if t1 <= t0:
+        return units(turn) if a <= t1 < b else 0
+    overlap = min(t1, b) - max(t0, a)
+    return units(turn) * overlap / (t1 - t0) if overlap > 0 else 0
 
 
-def calibrate(samples, key, rkey, turns, t_now):
+class Series:
+    """Samples of one window within one reset period; pct never falls there, so stale low renders are ignored."""
+
+    def __init__(self, samples, key):
+        self.times = [s["t"] for s in samples]
+        self.resets = [s["resets"] for s in samples]
+        self.values, top, prev = [], None, None
+        for s in samples:
+            top = s[key] if top is None or s["resets"] != prev else max(top, s[key])
+            prev = s["resets"]
+            self.values.append(top)
+        # Start of the current reset period
+        self.start = len(samples) - 1
+        while self.start > 0 and self.resets[self.start - 1] == self.resets[-1]:
+            self.start -= 1
+
+    def at(self, t):
+        """Index of the latest sample at or before t, or None."""
+        i = bisect.bisect_right(self.times, t) - 1
+        return i if i >= 0 else None
+
+
+def calibrate(series, turns, t_now):
     """% per unit: low percentile over whole past hours where local usage and a rise of >= 1 coincide."""
     hours = Counter()
     for tr in turns:
-        if tr["t"] >= t_now - 7 * DAY:
-            hours[tr["t"] // HOUR * HOUR] += units(tr)
+        if tr["t"] < t_now - 7 * DAY:
+            continue
+        h = tr["t0"] // HOUR * HOUR
+        while h <= tr["t"]:
+            hours[h] += units_between(tr, h, h + HOUR)
+            h += HOUR
     ratios = []
     for h, u in hours.items():
         if h + HOUR > t_now or u <= 0:
             continue
-        s, e = value_at(samples, h), value_at(samples, h + HOUR)
-        if s and e and s[rkey] == e[rkey] and e[key] - s[key] >= 1:
-            ratios.append((e[key] - s[key]) / u)
+        s, e = series.at(h), series.at(h + HOUR)
+        if s is None or e is None or series.resets[s] != series.resets[e]:
+            continue
+        rise = series.values[e] - series.values[s]
+        if rise >= 1:
+            ratios.append(rise / u)
     if len(ratios) < 5:
         return None
     ratios.sort()
@@ -296,34 +344,34 @@ def calibrate(samples, key, rkey, turns, t_now):
 
 
 def window(key, rkey, per_s, pcts, turns, t_now, session):
-    samples = [p for p in pcts if isinstance(p.get(key), (int, float))]
+    samples = [dict(p, resets=p.get(rkey)) for p in pcts if isinstance(p.get(key), (int, float))]
     if not samples:
         return {"verdict": "go"}
-    resets = samples[-1].get(rkey)
+    series = Series(samples, key)
+    resets = samples[-1]["resets"]
     if not isinstance(resets, (int, float)) or resets <= t_now:
         return {"pct": 0, "verdict": "go"}
-    same = [s for s in samples if s.get(rkey) == resets]
-    pct = samples[-1][key]
+    pct = series.values[-1]
 
     def burn(span):
-        base = value_at(same, t_now - span)
-        if base is not None:
-            covered = span
-        else:
-            base = next(s for s in same if s["t"] > t_now - span)
-            covered = t_now - base["t"]
+        # Baseline: the last observation before the span. If observation stopped earlier, the rise is
+        # spread back to that observation instead of being booked inside the span.
+        i = series.at(t_now - span)
+        if i is None or i < series.start:
+            i = series.start
+        covered = t_now - series.times[i]
         if covered < 600:
             return None
-        return max((pct - base[key]) * HOUR / covered, 0)
+        return max((pct - series.values[i]) * HOUR / covered, 0)
 
     b30, b60 = burn(1800), burn(HOUR)
     left = resets - t_now
     cap = 100 - per_s * left
     projected = pct + b60 * left / HOUR if b60 is not None else None
-    k = calibrate(samples, key, rkey, turns, t_now)
+    k = calibrate(series, turns, t_now)
     own = None
     if k is not None:
-        own = sum(units(tr) for tr in turns if tr.get("session") == session and tr["t"] > t_now - HOUR) * k
+        own = sum(units_between(tr, t_now - HOUR, t_now + 1) for tr in turns if tr.get("session") == session) * k
     if pct >= cap or (b60 and (cap - pct) / b60 < 1):
         verdict = "wait"
     elif projected is not None and projected > cap:
@@ -342,12 +390,20 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
     }.items() if v is not None}
 
 
-def build_report(records, t_now, session):
+def unlogged_turns(transcript):
+    """The current session's usage not logged yet (its turn is still running); read-only."""
+    if not transcript or not os.path.isfile(transcript):
+        return []
+    return extract_turns(unread_lines(transcript)[1], None, True)[1]
+
+
+def build_report(records, t_now, session, transcript=None):
     timed = []
-    for r in records:
+    for r in records + (unlogged_turns(transcript) if session else []):
         t = parse_iso(r.get("ts"))
         if t is not None:
-            timed.append(dict(r, t=t))
+            t0 = parse_iso(r.get("t0"))
+            timed.append(dict(r, t=t, t0=t0 if t0 is not None and t0 <= t else t))
     pcts = sorted((r for r in timed if r.get("kind") == "pct"), key=lambda r: r["t"])
     turns = [r for r in timed if r.get("kind") == "turn"]
     windows = {name: window(name, rkey, per_s, pcts, turns, t_now, session)
@@ -377,8 +433,8 @@ def format_text(report):
     t_now = report["now"]
 
     def when(t):
-        fmt = "%H:%M" if t - t_now < DAY else "%a %H:%M"
-        return time.strftime(fmt, time.localtime(t))
+        same_day = time.localtime(t)[:3] == time.localtime(t_now)[:3]
+        return time.strftime("%H:%M" if same_day else "%a %H:%M", time.localtime(t))
 
     def num(x):
         return "?" if x is None else ("%.1f" % x).rstrip("0").rstrip(".")
@@ -447,7 +503,7 @@ def main(argv):
             print("usage: claude-usage [--json] [--session ID]", file=sys.stderr)
             return 2
     t_now = now()
-    report = build_report(read_recent(t_now), t_now, session)
+    report = build_report(read_recent(t_now), t_now, session, os.environ.get("CLAUDE_USAGE_TRANSCRIPT"))
     try:
         append(advice(report))
     except OSError:
