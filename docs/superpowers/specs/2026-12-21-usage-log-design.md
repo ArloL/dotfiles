@@ -28,7 +28,7 @@ Secondary: keep enough history for later analysis (which projects, models, effor
 
 ## Constraints
 
-- macOS `sh` and `jq`, like `config/claude/statusline-command.sh`; `config/` is symlinked to `~/.config`, `claude/settings.json` to `~/.claude/settings.json`
+- Python 3.9+, standard library only (`config/claude/claude_usage.py`; first built in shell and jq, ported on review); `config/` is symlinked to `~/.config`, `claude/settings.json` to `~/.claude/settings.json`
 - Each line under 4 KB so an `O_APPEND` write stays atomic
 - Hooks always exit 0 and run with `"async": true`
 
@@ -53,7 +53,7 @@ Every line: `{"v":1,"kind":...,"ts":<ISO-8601 UTC>,"machine":<short hostname>}` 
 
 ### `pct` (from the status line)
 
-Written only when 5h%, 7d% or a reset time differs from the last `pct` line written on this machine (state in `usage/.last-pct`). Two sessions racing may both write; readers dedupe.
+Written when 5h%, 7d% or a reset time differs from the last `pct` line written on this machine, and as a heartbeat every 10 min while unchanged, so gaps in observation show (state in `usage/.last-pct`). Two sessions racing may both write; readers take a running maximum within a reset period, which also ignores stale renders.
 
 | Field | Source |
 |---|---|
