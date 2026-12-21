@@ -5,6 +5,7 @@ set -o nounset
 
 input=$(cat)
 printf '%s' "$input" > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-latest.json"
+printf '%s' "$input" | bash "$(dirname "$0")/usage-pct.sh" >/dev/null 2>&1 || true
 
 NOW=$(date +%s)
 

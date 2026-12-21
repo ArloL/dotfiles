@@ -111,6 +111,42 @@ test_turn_day_file_from_now() {
   assert_eq yes "$(test -f "$CLAUDE_USAGE_DIR/2026-12-21.jsonl" && echo yes)" dayfile
 }
 
+# --- Task 2: pct lines ---
+
+SAMPLE=$SRC/sample.json
+pct_render() { run_quiet usage-pct.sh < "$1"; }
+
+test_pct_first_render() {
+  pct_render "$SAMPLE"
+  assert_eq '{"v":1,"kind":"pct","ts":"2026-12-20T18:06:40Z","machine":"testmac","session":"abc123...","h5":23.5,"h5_resets":1738425600,"d7":41.2,"d7_resets":1738857600}' \
+    "$(day_lines)" pct
+}
+
+test_pct_skips_unchanged() {
+  pct_render "$SAMPLE"
+  pct_render "$SAMPLE"
+  assert_eq 1 "$(line_count)" dedupe
+}
+
+test_pct_writes_on_reset_change() {
+  pct_render "$SAMPLE"
+  jq '.rate_limits.five_hour.resets_at += 18000' "$SAMPLE" > "$T/s.json"
+  pct_render "$T/s.json"
+  assert_eq 2 "$(line_count)" reset
+}
+
+test_pct_absent_rate_limits() {
+  jq 'del(.rate_limits)' "$SAMPLE" > "$T/s.json"
+  pct_render "$T/s.json"
+  assert_eq 0 "$(line_count)" absent
+}
+
+test_statusline_output_unchanged() {
+  assert_eq "cw:8% 5h:24% 5hr:0h00m 7d:41%" \
+    "$(CLAUDE_CONFIG_DIR=$T bash "$SRC/statusline-command.sh" < "$SAMPLE")" statusline
+  assert_eq 1 "$(CLAUDE_USAGE_DIR=$T/usage line_count)" "statusline logs pct"
+}
+
 # --- runner ---
 
 for name in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "${1:-}"); do
