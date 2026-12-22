@@ -33,6 +33,8 @@ class Base(unittest.TestCase):
                         CLAUDE_USAGE_MACHINE="testmac", CLAUDE_CONFIG_DIR=self.t)
         self.env.pop("CLAUDE_ENV_FILE", None)
         self.env.pop("CLAUDE_USAGE_SESSION", None)
+        self.env.pop("CLAUDE_USAGE_TRANSCRIPT", None)
+        self.env.pop("CLAUDE_USAGE_PROBE", None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -226,7 +228,7 @@ class SessionStartTests(Base):
         self.assertEqual(zlib.crc32(open(p, "rb").read()), before)
 
 
-class ReportTests(Base):
+class ReportBase(Base):
     def write(self, obj):
         os.makedirs(self.dir, exist_ok=True)
         with open(f"{self.dir}/2026-12-20.jsonl", "a") as f:
@@ -253,6 +255,8 @@ class ReportTests(Base):
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
 
+
+class ReportTests(ReportBase):
     def test_go_under_cap(self):
         self.pct(-H, 20, NOW + 4 * H, 50, NOW + 5 * D)
         self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
@@ -297,9 +301,20 @@ class ReportTests(Base):
 
     def test_no_data(self):
         r = self.report()
-        self.assertEqual([r["verdict"], "k" in r], ["go", False])
+        self.assertEqual([r["verdict"], "k" in r], ["unknown", False])
         p = self.run_cli([])
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((p.returncode, p.stdout.splitlines()[-1]), (0, "verdict: unknown"), p.stderr)
+
+    def test_one_window_missing_uses_the_other(self):
+        self.write({"v": 1, "kind": "pct", "ts": iso(NOW), "machine": "testmac", "d7": 50, "d7_resets": NOW + 5 * D})
+        r = self.report()
+        self.assertEqual([r["windows"]["h5"]["verdict"], r["verdict"]], ["unknown", "go"])
+
+    def test_default_k_without_history(self):
+        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        self.turn(-300, "s1", "claude-opus-5-5", 1000000, 0)
+        w = self.report()["windows"]
+        self.assertEqual([w["h5"]["self_per_h"], w["d7"]["self_per_h"]], [7, 0.87])
 
     def test_self_share(self):
         r5, start = NOW + 3 * H, 1797789600 - 6 * H  # 12:00Z
@@ -366,7 +381,59 @@ class ReportTests(Base):
 
     def test_wrapper_runs(self):
         p = subprocess.run(["sh", f"{SRC}/claude-usage", "--json"], capture_output=True, text=True, env=self.env)
-        self.assertEqual((p.returncode, json.loads(p.stdout)["verdict"]), (0, "go"))
+        self.assertEqual((p.returncode, json.loads(p.stdout)["verdict"]), (0, "unknown"))
+
+
+class ProbeTests(ReportBase):
+    """claude-usage asks a nested `claude` for the percentages where no status line runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = f"{self.t}/bin"
+        os.makedirs(self.bin)
+        self.env.update(PATH=self.bin + os.pathsep + os.environ["PATH"], CLAUDE_USAGE_PROBE="1")
+        self.fake(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+            "five_hour": {"utilization": 0.29, "resetsAt": NOW + 4 * H},
+            "seven_day": {"utilization": 0.5, "resetsAt": NOW + 5 * D}}}}))
+
+    def fake(self, out, code=0):
+        with open(f"{self.t}/out", "w") as f:
+            f.write('{"type":"system"}\nnot json\n' + out + "\n")
+        with open(f"{self.bin}/claude", "w") as f:
+            f.write(f"#!/bin/sh\necho call >> '{self.t}/calls'\ncat '{self.t}/out'\nexit {code}\n")
+        os.chmod(f"{self.bin}/claude", 0o755)
+
+    def calls(self):
+        p = f"{self.t}/calls"
+        return len(open(p).readlines()) if os.path.exists(p) else 0
+
+    def test_logs_percentages(self):
+        r = self.report()
+        self.assertEqual([r["verdict"], r["windows"]["h5"]["pct"], r["windows"]["d7"]["pct"]], ["go", 29, 50])
+        self.assertEqual(self.kind("pct"), [{"v": 1, "kind": "pct", "ts": iso(NOW), "machine": "testmac",
+                                             "session": "s1", "h5": 29, "h5_resets": NOW + 4 * H,
+                                             "d7": 50, "d7_resets": NOW + 5 * D}])
+
+    def test_reuses_a_recent_reading(self):
+        self.pct(-599, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.report()
+        self.assertEqual(self.calls(), 0)
+
+    def test_replaces_an_old_reading(self):
+        self.pct(-600, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.assertEqual([self.report()["windows"]["h5"]["burn_60m"], self.calls()], [54, 1])
+
+    def test_off_by_default(self):
+        self.env.pop("CLAUDE_USAGE_PROBE")
+        self.assertEqual([self.report()["verdict"], self.calls()], ["unknown", 0])
+
+    def test_failures_leave_unknown(self):
+        self.fake("", 1)
+        self.assertEqual(self.report()["verdict"], "unknown")
+        self.fake('{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}')
+        self.assertEqual(self.report()["verdict"], "unknown")
+        self.env["PATH"] = os.path.dirname("/bin/sh")
+        self.assertEqual(self.report()["verdict"], "unknown", "no claude on PATH")
 
 
 if __name__ == "__main__":

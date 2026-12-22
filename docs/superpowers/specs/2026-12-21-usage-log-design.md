@@ -17,7 +17,7 @@ Secondary: keep enough history for later analysis (which projects, models, effor
 
 - A server, or syncing logs between machines
 - Seeing claude.ai or phone usage: it only appears as the unexplained remainder ("others")
-- Cloud sessions in this change: their settings come from a separate setup repo (`~/arlo-setup`); see "Later"
+- Cloud sessions in this change: their settings come from a separate setup repo (`~/arlo-setup`); see "Cloud sessions"
 - Prompt or response content
 
 ## Anti-goals
@@ -131,8 +131,17 @@ Converting units to percent: estimate `k` (% per unit) from past hours on this m
 - Which scheduling tool to use for the wake-up on a Mac session, and confirming push notifications reach the phone
 - Test fixtures: a sample transcript chunk with streamed duplicates, a subagent run, a day boundary
 
+## Cloud sessions
+
+Installed by `claude-code-web-environment-setup`, which sets `CLAUDE_USAGE_PROBE=1`.
+
+- Tested 2026-12-22: the status line never runs there, transcripts, hook input and `get_session` carry no percentages, and `claude --print /usage` shows only the session's cost
+- A nested `claude --print` does report both windows, in its `rate_limit_event`. `claude-usage` makes that call (about 700 Haiku tokens) when its last `pct` line is 10 min old; a session that never asks spends nothing
+- The first check has no burn rate; a second one 10 min later does
+- A fresh VM can't calibrate `k`, so it uses `DEFAULT_K`, measured on a Mac
+- No percentages at all gives `unknown`, not `go`
+
 ## Later
 
-- Cloud sessions: same hook via `~/arlo-setup`, with `pct` taken from the session's own rate-limit events
 - A server receiving these lines unchanged, if "others" is too large to act on
 - Rolling old days into hourly totals if a year of files ever gets slow
