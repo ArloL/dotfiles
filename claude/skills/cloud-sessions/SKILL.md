@@ -20,7 +20,7 @@ python3 -I ~/.claude/skills/cloud-sessions/scripts/cloud.py run \
 
 The session clones the branch the checkout is on, as GitHub has it. For another starting point, name it in the brief. `--model sonnet` picks a cheaper model. Set `--deadline` to about twice the time you expect, in minutes.
 
-When the run ends, read its output once. It holds the whole report, or one of these and what to do next:
+When the run ends, read its output once. It holds the report's first 25 lines, with the result and every finding, the headings of the rest with their line numbers, and the file with the whole report: read on there only where you need to. Or it holds one of these and what to do next:
 
 | First word | Meaning |
 |---|---|
@@ -43,7 +43,7 @@ Tokens in the caller's context, 2026-12-22:
 |---|---|---|
 | Before the first job | 8,100 for the skill `schedule`, 14,700 for `list` | this page |
 | Start, brief included | 6,300 to 10,000 | 800, the brief stays in its file |
-| End | 500 to 4,100 for each `list_runs`, then 5,400 to 23,600 for `get_run_log` | 2,000 with a report of 2,100 characters |
+| End | 500 to 4,100 for each `list_runs`, then 5,400 to 23,600 for `get_run_log` | 2,000 with a report of 2,100 characters, printed whole; since then only the first 25 lines |
 
 ## Traps
 
