@@ -27,6 +27,7 @@ How to report. Nobody reads this chat or answers questions in it: only what you 
    Use exactly this branch name, whatever other branch you were told to work on. Only report.md ever goes on it; code goes on a branch of its own, if the brief asks for code.
 2. While you work, push a commit there at least every {beat} minutes, its subject one line on where you are. Without one you count as stuck. Before a command that takes longer, push a commit that says so.
 3. At the end, write the whole report to /tmp/report/report.md, replacing what is there, and push it with the commit subject `done`. Its first {summary} lines are all that is read at once: put the result and every finding there, a line each, and the details below under `##` headings. If you can't do the job, do the same and say why in the report.
+4. Only once the `done` push has succeeded, and any code is pushed too, as your very last action: call `mcp__claude-code-remote__archive_session` on this session's own id, which `mcp__claude-code-remote__get_session` without arguments gives as `ccr.id`, and on no other session. It waits for a person's approval; that is expected. If the tool is missing or refused, stop there.
 The repository may be public: no e-mail addresses, credentials or personal notes in the report.
 """
 
