@@ -98,11 +98,13 @@ Each verdict it gives: `session`, `verdict`, `h5`, `d7`, burn rates, `self_share
 Reports:
 
 - Current 5h% and 7d% and time to each reset
-- Burn rate in %/h over the last 30 and 60 minutes, from `pct` lines
-- Own usage over the same spans: this session plus its subagents, in cost-weighted units (tokens weighted by list price per model: cache reads cheap, output expensive)
+- Burn rate in %/h from `pct` lines: 5h over the last hour; 7d over the last 24 hours, or the average since its reset, so nights count
+- Own usage over the same span: this session plus its subagents, in cost-weighted units (tokens weighted by list price per model: cache reads cheap, output expensive)
 - Own share of the percentage movement, and "others" as the rest
 - Projected time to 100% for each window versus its reset
 - Verdict: `go`, `slow down`, or `wait until <local time>`; the stricter of the 5h and 7d results wins
+
+A 7d `slow down` becomes `go` when the 5h window says `go` and resets within the hour, since what is left of it is lost, unless 7d is within 15 points of its cap.
 
 Cap: agents may use a window up to `100% − reserve`, where the reserve shrinks as the reset nears (Arlo's decision):
 
@@ -137,7 +139,7 @@ Installed by `claude-code-web-environment-setup`, which sets `CLAUDE_USAGE_PROBE
 
 - Tested 2026-12-22: the status line never runs there, transcripts, hook input and `get_session` carry no percentages, and `claude --print /usage` shows only the session's cost
 - A nested `claude --print` does report both windows, in its `rate_limit_event`. `claude-usage` makes that call (about 700 Haiku tokens) when its last `pct` line is 10 min old; a session that never asks spends nothing
-- The first check has no burn rate; a second one 10 min later does
+- The first check has a 7d burn rate but none for 5h; a second one 10 min later has both
 - A fresh VM can't calibrate `k`, so it uses `DEFAULT_K`, measured on a Mac
 - No percentages at all gives `unknown`, not `go`
 
