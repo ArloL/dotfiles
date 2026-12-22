@@ -1,13 +1,13 @@
 ---
 name: cloud-sessions
-description: Use when handing a job on a GitHub repository to a Claude Code cloud session (Claude Code on the web, a Linux container) from a session without a terminal, when this Mac is too busy for another worker, or when `claude --cloud` says it requires an interactive terminal, RemoteTrigger answers or run logs fill the context, `isolation: "remote"` ran locally, or nothing reports that a cloud session has ended.
+description: Use when handing a job on a GitHub repository to a Claude Code cloud session (Claude Code on the web, a Linux container) from a session without a terminal, when the local machine is too busy for another worker, or when `claude --cloud` says it requires an interactive terminal, RemoteTrigger answers or run logs fill the context, `isolation: "remote"` ran locally, or nothing reports that a cloud session has ended.
 ---
 
 # Cloud sessions
 
 `scripts/cloud.py` starts a cloud session from a brief in a file and ends when its report is there, so a background run of it wakes you, a subagent too.
 
-Use one for work that needs only Linux and what is on GitHub: web code, sync, fuzzing, reviews. Keep a job here if it needs macOS, Xcode, the Simulator, the display, a device, this Mac's files or logins, or commits that aren't pushed. Cloud sessions draw on the same usage limits.
+Use one for work that needs only Linux and what is on GitHub: web code, sync, fuzzing, reviews. It can't do a job that needs macOS, Xcode, the Simulator, a display, a device, local files or logins, or commits that aren't pushed. Cloud sessions draw on the same usage limits.
 
 ## Start a job
 
