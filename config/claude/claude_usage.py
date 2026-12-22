@@ -5,6 +5,9 @@
   claude_usage.py pct        status-line JSON on stdin; logs 5h/7d percentage changes
   claude_usage.py [--json] [--session ID]   verdict for agents
 
+CLAUDE_USAGE_PROBE=1: no status line runs here (cloud sessions), so the verdict asks a nested `claude`
+for the percentages when the last reading is PCT_HEARTBEAT old.
+
 Overrides: CLAUDE_USAGE_DIR, CLAUDE_USAGE_NOW, CLAUDE_USAGE_MACHINE. Standard library only, Python 3.9+.
 """
 
@@ -14,7 +17,9 @@ import json
 import math
 import os
 import shlex
+import shutil
 import socket
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -30,7 +35,10 @@ WINDOWS = {"h5": ("h5_resets", 1 / HOUR), "d7": ("d7_resets", 1.5 / DAY)}
 # Units: tokens weighted by list price relative to Opus input tokens
 MODEL_WEIGHT = [("opus", 1.0), ("sonnet", 0.6), ("haiku", 0.2)]
 TOKEN_WEIGHT = {"in": 1, "out": 5, "cache_read": 0.1, "cache_w5m": 1.25, "cache_w1h": 2}
-RANK = {"go": 0, "slow down": 1, "wait": 2}
+# % per unit until a machine has its own history (a cloud VM never does); measured on a Mac, 2026-12-22
+DEFAULT_K = {"h5": 7e-6, "d7": 8.7e-7}
+# "unknown" loses to any window that has data
+RANK = {"unknown": -1, "go": 0, "slow down": 1, "wait": 2}
 
 
 # --- log files ---
@@ -274,6 +282,46 @@ def log_pct(status):
         f.write("%s\t%d" % (key, now()))
 
 
+# --- probe ---
+
+# Smallest call that still reports the limits: no tools, MCP, skills, settings or hooks
+PROBE_ARGS = ["--print", "--verbose", "--output-format", "stream-json", "--model", "haiku",
+              "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+              "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
+              "--system-prompt", "Reply with ok", "ok"]
+
+
+def probe(session):
+    claude = shutil.which("claude")
+    if not claude:
+        return
+    try:
+        out = subprocess.run([claude] + PROBE_ARGS, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+            continue
+        windows = (event.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+        limits = {name: {"used_percentage": round(w["utilization"] * 100, 2), "resets_at": w.get("resetsAt")}
+                  for name, w in windows.items() if isinstance((w or {}).get("utilization"), (int, float))}
+        log_pct({"rate_limits": limits, "session_id": session or None})
+
+
+def probe_if_stale(records, t_now, session):
+    """True if it probed."""
+    last = max((parse_iso(r.get("ts")) or 0 for r in records if r.get("kind") == "pct"), default=0)
+    if os.environ.get("CLAUDE_USAGE_PROBE") != "1" or t_now - last < PCT_HEARTBEAT:
+        return False
+    probe(session)
+    return True
+
+
 # --- report ---
 
 def units(turn):
@@ -346,7 +394,7 @@ def calibrate(series, turns, t_now):
 def window(key, rkey, per_s, pcts, turns, t_now, session):
     samples = [dict(p, resets=p.get(rkey)) for p in pcts if isinstance(p.get(key), (int, float))]
     if not samples:
-        return {"verdict": "go"}
+        return {"verdict": "unknown"}
     series = Series(samples, key)
     resets = samples[-1]["resets"]
     if not isinstance(resets, (int, float)) or resets <= t_now:
@@ -368,10 +416,8 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
     left = resets - t_now
     cap = 100 - per_s * left
     projected = pct + b60 * left / HOUR if b60 is not None else None
-    k = calibrate(series, turns, t_now)
-    own = None
-    if k is not None:
-        own = sum(units_between(tr, t_now - HOUR, t_now + 1) for tr in turns if tr.get("session") == session) * k
+    k = calibrate(series, turns, t_now) or DEFAULT_K[key]
+    own = sum(units_between(tr, t_now - HOUR, t_now + 1) for tr in turns if tr.get("session") == session) * k
     if pct >= cap or (b60 and (cap - pct) / b60 < 1):
         verdict = "wait"
     elif projected is not None and projected > cap:
@@ -385,7 +431,7 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
     return {k2: v for k2, v in {
         "pct": pct, "resets": resets, "left_h": r2(left / HOUR), "cap": r2(cap),
         "burn_30m": r2(b30), "burn_60m": r2(b60), "self_per_h": r2(own),
-        "others_per_h": r2(max(b60 - own, 0)) if own is not None and b60 is not None else None,
+        "others_per_h": r2(max(b60 - own, 0)) if b60 is not None else None,
         "projected": r2(projected), "k": k, "verdict": verdict, "until": until,
     }.items() if v is not None}
 
@@ -503,7 +549,13 @@ def main(argv):
             print("usage: claude-usage [--json] [--session ID]", file=sys.stderr)
             return 2
     t_now = now()
-    report = build_report(read_recent(t_now), t_now, session, os.environ.get("CLAUDE_USAGE_TRANSCRIPT"))
+    records = read_recent(t_now)
+    try:
+        if probe_if_stale(records, t_now, session):
+            records = read_recent(t_now)
+    except OSError:
+        pass
+    report = build_report(records, t_now, session, os.environ.get("CLAUDE_USAGE_TRANSCRIPT"))
     try:
         append(advice(report))
     except OSError:
