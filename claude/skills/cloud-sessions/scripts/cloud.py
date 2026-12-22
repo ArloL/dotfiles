@@ -26,9 +26,12 @@ How to report. Nobody reads this chat or answers questions in it: only what you 
    git worktree add --detach /tmp/report && cd /tmp/report && git checkout --orphan {branch} && git rm -rfq . && echo started > report.md && git add report.md && git commit -m started && git push origin HEAD:refs/heads/{branch}
    Use exactly this branch name, whatever other branch you were told to work on. Only report.md ever goes on it; code goes on a branch of its own, if the brief asks for code.
 2. While you work, push a commit there at least every {beat} minutes, its subject one line on where you are. Without one you count as stuck. Before a command that takes longer, push a commit that says so.
-3. At the end, write the whole report to /tmp/report/report.md, replacing what is there, and push it with the commit subject `done`. If you can't do the job, do the same and say why in the report.
+3. At the end, write the whole report to /tmp/report/report.md, replacing what is there, and push it with the commit subject `done`. Its first {summary} lines are all that is read at once: put the result and every finding there, a line each, and the details below under `##` headings. If you can't do the job, do the same and say why in the report.
 The repository may be public: no e-mail addresses, credentials or personal notes in the report.
 """
+
+
+SUMMARY = 25  # lines
 
 
 def git(repo, *args, timeout=60):
@@ -121,7 +124,17 @@ def finish(a, branch, head):
         kept = f"branch {branch} could not be deleted"
     else:
         kept = "branch deleted"
-    return f"{report.rstrip()}\n\nDONE: report saved to {saved}, {kept}", 0
+    return f"{brief_view(report)}\n\nDONE: report saved to {saved}, {kept}", 0
+
+
+def brief_view(report):
+    """The report's first lines, and where the headings of the rest are, to read on from the file."""
+    lines = report.rstrip().splitlines()
+    shown, rest = lines[:SUMMARY], lines[SUMMARY:]
+    if rest:
+        shown.append(f"\n{len(rest)} more lines in the file:")
+        shown += [f"{n}: {line}" for n, line in enumerate(rest, SUMMARY + 1) if line.startswith("#")]
+    return "\n".join(shown)
 
 
 def main():
@@ -151,7 +164,7 @@ def main():
         if not on or git(a.repo, "merge-base", "--is-ancestor", local, f"refs/remotes/origin/{on}") is None:
             sys.exit(f"NOT STARTED: {a.repo} is not on a pushed branch, the session would not see its commits")
         environment = a.environment or (ENVIRONMENT.read_text().strip() if ENVIRONMENT.exists() else None)
-        prompt = FRAME.format(brief=a.brief.read_text().strip(), branch=branch, repo=a.repo.name, beat=max(a.silent // 2, 1))
+        prompt = FRAME.format(brief=a.brief.read_text().strip(), branch=branch, repo=a.repo.name, beat=max(a.silent // 2, 1), summary=SUMMARY)
         session, screen = create(a.repo, prompt, environment, a.model)
         log = Path(tempfile.gettempdir()) / f"{branch.replace('/', '-')}.screen.txt"
         log.write_text(screen)
