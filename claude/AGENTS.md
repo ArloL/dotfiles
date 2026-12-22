@@ -10,4 +10,5 @@
 * The Bash tool runs zsh: unquoted `$list` stays one word, so a command or loop over it silently finds nothing. Use an array, `${=list}` or `xargs`, and double-check empty results
 * zsh: quote every URL and any argument containing `?`, `*` or `[`; unquoted, zsh globs it and aborts with `no matches found`
 * zsh: never assign `status`, `ARGC`, `LINENO`, `PPID`, `HISTCMD` (read-only, kills the script) or `path`, `argv` (silently breaks `PATH`/arguments); use `run_state`, `dirs`, `args`
+* zsh: brace a variable before a colon, `"${1}:refs/x"`: `$1:r` is a path modifier (strips the extension), even inside double quotes, so `"$1:refs/x"` silently becomes `<$1>efs/x`. Same for `:h`, `:t`, `:e` and others
 * Never hit a rate limit: run scripted request loops (curl, `xargs -P`, browser `fetch`) sequentially, at least 3 s apart per host, 10 s for search or API endpoints. Prefer one listing (sitemap, index), cache to disk, watch `Retry-After` and `X-RateLimit-*`, stop at the first 429. Most care on my logged-in accounts: a ban hits me
