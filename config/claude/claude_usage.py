@@ -32,6 +32,10 @@ KEEP_DAYS = 8
 PCT_HEARTBEAT = 600
 # Reserve per second until reset: 1% per hour (5h), 1.5% per day (7d)
 WINDOWS = {"h5": ("h5_resets", 1 / HOUR), "d7": ("d7_resets", 1.5 / DAY)}
+LABELS = {"h5": "5h", "d7": "7d"}
+# A 7d "slow down" gives way when the 5h window resets within the hour, unless 7d is this close to its
+# cap: a whole 5h window is about 12 points of 7d
+D7_MARGIN = 15
 # Units: tokens weighted by list price relative to Opus input tokens
 MODEL_WEIGHT = [("opus", 1.0), ("sonnet", 0.6), ("haiku", 0.2)]
 TOKEN_WEIGHT = {"in": 1, "out": 5, "cache_read": 0.1, "cache_w5m": 1.25, "cache_w1h": 2}
@@ -414,11 +418,18 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
 
     b30, b60 = burn(1800), burn(HOUR)
     left = resets - t_now
+    # 7d: an hour says nothing about nights, so take the last 24 h, or the average since the reset
+    rate, span = b60, HOUR
+    if key == "d7":
+        span = DAY
+        i = series.at(t_now - DAY)
+        rate = burn(DAY) if i is not None and i >= series.start else pct * HOUR / max(7 * DAY - left, DAY)
     cap = 100 - per_s * left
-    projected = pct + b60 * left / HOUR if b60 is not None else None
+    projected = pct + rate * left / HOUR if rate is not None else None
     k = calibrate(series, turns, t_now) or DEFAULT_K[key]
-    own = sum(units_between(tr, t_now - HOUR, t_now + 1) for tr in turns if tr.get("session") == session) * k
-    if pct >= cap or (b60 and (cap - pct) / b60 < 1):
+    own = sum(units_between(tr, t_now - span, t_now + 1) for tr in turns
+              if tr.get("session") == session) * k * HOUR / span
+    if pct >= cap or (rate and (cap - pct) / rate < 1):
         verdict = "wait"
     elif projected is not None and projected > cap:
         verdict = "slow down"
@@ -430,8 +441,8 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
         until = math.floor(min(resets, max(t_now + 1800, resets - (100 - pct - 1) / per_s)))
     return {k2: v for k2, v in {
         "pct": pct, "resets": resets, "left_h": r2(left / HOUR), "cap": r2(cap),
-        "burn_30m": r2(b30), "burn_60m": r2(b60), "self_per_h": r2(own),
-        "others_per_h": r2(max(b60 - own, 0)) if b60 is not None else None,
+        "burn_30m": r2(b30), "burn_60m": r2(b60), "burn": r2(rate), "self_per_h": r2(own),
+        "others_per_h": r2(max(rate - own, 0)) if rate is not None else None,
         "projected": r2(projected), "k": k, "verdict": verdict, "until": until,
     }.items() if v is not None}
 
@@ -455,9 +466,16 @@ def build_report(records, t_now, session, transcript=None):
     windows = {name: window(name, rkey, per_s, pcts, turns, t_now, session)
                for name, (rkey, per_s) in WINDOWS.items()}
     verdict = max((w["verdict"] for w in windows.values()), key=RANK.get)
+    h5, d7 = windows["h5"], windows["d7"]
+    use_5h = verdict == "slow down" and h5["verdict"] == "go" and h5.get("left_h", 5) < 1 \
+        and d7["pct"] + D7_MARGIN <= d7["cap"]
+    limited_by = [name for name, w in windows.items() if w["verdict"] == verdict and RANK[verdict] > 0]
+    if use_5h:
+        verdict, limited_by = "go", []
     until = max((w["until"] for w in windows.values() if w.get("until")), default=None)
     return {k: v for k, v in {
         "now": t_now, "session": session or None, "k": windows["h5"].get("k"), "verdict": verdict,
+        "limited_by": limited_by or None, "use_5h": use_5h or None,
         "until": until if verdict == "wait" else None, "windows": windows,
     }.items() if v is not None}
 
@@ -470,7 +488,7 @@ def advice(report):
     return {k: v for k, v in {
         "v": 1, "kind": "advice", "ts": iso(report["now"]), "machine": machine(),
         "session": report.get("session"), "verdict": report["verdict"], "until": report.get("until"),
-        "h5": h5.get("pct"), "d7": d7.get("pct"), "burn_h5": h5.get("burn_60m"), "burn_d7": d7.get("burn_60m"),
+        "h5": h5.get("pct"), "d7": d7.get("pct"), "burn_h5": h5.get("burn_60m"), "burn_d7": d7.get("burn"),
         "self_share": share,
     }.items() if v is not None}
 
@@ -489,7 +507,7 @@ def format_text(report):
         return "?" if x is None else num(x) + "%/h"
 
     out = []
-    for name, label in (("h5", "5h"), ("d7", "7d")):
+    for name, label in LABELS.items():
         w = report["windows"][name]
         s = "%s  %s%%" % (label, num(w.get("pct")))
         if "cap" in w:
@@ -497,12 +515,17 @@ def format_text(report):
         if "resets" in w:
             left = (w["resets"] - t_now) // 60
             s += "  resets %s (%dh%02dm)" % (when(w["resets"]), left // 60, left % 60)
-        s += "  burn %s  you %s  others %s  %s" % (rate(w.get("burn_60m")), rate(w.get("self_per_h")),
+        s += "  burn %s  you %s  others %s  %s" % (rate(w.get("burn")), rate(w.get("self_per_h")),
                                                    rate(w.get("others_per_h")), w["verdict"])
         if w.get("until"):
             s += " until " + when(w["until"])
         out.append(s)
-    out.append("verdict: " + report["verdict"] + (" until " + when(report["until"]) if report.get("until") else ""))
+    s = "verdict: " + report["verdict"] + (" until " + when(report["until"]) if report.get("until") else "")
+    if report.get("limited_by"):
+        s += " (%s)" % ", ".join(LABELS[name] for name in report["limited_by"])
+    if report.get("use_5h"):
+        s += " (5h resets soon, what's left of it is lost)"
+    out.append(s)
     return "\n".join(out)
 
 

@@ -246,7 +246,7 @@ class ReportBase(Base):
         """Six whole hours calibrating k to 0.001 % per unit; h5 at 16 at 18:00Z, reset in 3h."""
         start = 1797789600 - 6 * H
         for h in range(7):
-            self.pct(start + h * H - NOW, 10 + h, NOW + 3 * H, 50, NOW + 5 * D)
+            self.pct(start + h * H - NOW, 10 + h, NOW + 3 * H, 20, NOW + 5 * D)
         for h in range(6):
             self.turn(start + h * H + 1800 - NOW, "other", "claude-opus-5-5", 1000, 0)
 
@@ -258,21 +258,21 @@ class ReportBase(Base):
 
 class ReportTests(ReportBase):
     def test_go_under_cap(self):
-        self.pct(-H, 20, NOW + 4 * H, 50, NOW + 5 * D)
-        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-H, 20, NOW + 4 * H, 20, NOW + 5 * D)
+        self.pct(0, 22, NOW + 4 * H, 20, NOW + 5 * D)
         r = self.report()
         h5, d7 = r["windows"]["h5"], r["windows"]["d7"]
         self.assertEqual([r["verdict"], h5["burn_60m"], h5["burn_30m"], h5["cap"], d7["cap"]], ["go", 2, 2, 96, 92.5])
 
     def test_slow_down(self):
-        self.pct(-H, 40, NOW + 3 * H, 50, NOW + 5 * D)
-        self.pct(0, 60, NOW + 3 * H, 50, NOW + 5 * D)
+        self.pct(-H, 40, NOW + 3 * H, 20, NOW + 5 * D)
+        self.pct(0, 60, NOW + 3 * H, 20, NOW + 5 * D)
         r = self.report()
         self.assertEqual([r["verdict"], r["windows"]["h5"]["projected"]], ["slow down", 120])
 
     def test_wait_soon(self):
-        self.pct(-H, 80, NOW + 2 * H, 50, NOW + 5 * D)
-        self.pct(0, 95, NOW + 2 * H, 50, NOW + 5 * D)
+        self.pct(-H, 80, NOW + 2 * H, 20, NOW + 5 * D)
+        self.pct(0, 95, NOW + 2 * H, 20, NOW + 5 * D)
         r = self.report()
         self.assertEqual([r["verdict"], r["until"]], ["wait", NOW + 1800])
 
@@ -288,14 +288,14 @@ class ReportTests(ReportBase):
         self.assertEqual([r["windows"]["h5"]["verdict"], r["verdict"], r["until"]], ["go", "wait", NOW + D])
 
     def test_reset_in_span(self):
-        self.pct(-3000, 80, NOW - 600, 50, NOW + 5 * D)
-        self.pct(-1200, 3, NOW + 4 * H, 50, NOW + 5 * D)
-        self.pct(0, 5, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-3000, 80, NOW - 600, 20, NOW + 5 * D)
+        self.pct(-1200, 3, NOW + 4 * H, 20, NOW + 5 * D)
+        self.pct(0, 5, NOW + 4 * H, 20, NOW + 5 * D)
         h5 = self.report()["windows"]["h5"]
         self.assertEqual([h5["burn_30m"], h5["burn_60m"]], [6, 6])
 
     def test_window_past_reset(self):
-        self.pct(-600, 50, NOW - 60, 50, NOW + 5 * D)
+        self.pct(-600, 50, NOW - 60, 20, NOW + 5 * D)
         h5 = self.report()["windows"]["h5"]
         self.assertEqual([h5["pct"], h5["verdict"], "resets" in h5], [0, "go", False])
 
@@ -306,45 +306,82 @@ class ReportTests(ReportBase):
         self.assertEqual((p.returncode, p.stdout.splitlines()[-1]), (0, "verdict: unknown"), p.stderr)
 
     def test_one_window_missing_uses_the_other(self):
-        self.write({"v": 1, "kind": "pct", "ts": iso(NOW), "machine": "testmac", "d7": 50, "d7_resets": NOW + 5 * D})
+        self.write({"v": 1, "kind": "pct", "ts": iso(NOW), "machine": "testmac", "d7": 20, "d7_resets": NOW + 5 * D})
         r = self.report()
         self.assertEqual([r["windows"]["h5"]["verdict"], r["verdict"]], ["unknown", "go"])
 
     def test_default_k_without_history(self):
-        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 22, NOW + 4 * H, 20, NOW + 5 * D)
         self.turn(-300, "s1", "claude-opus-5-5", 1000000, 0)
         w = self.report()["windows"]
-        self.assertEqual([w["h5"]["self_per_h"], w["d7"]["self_per_h"]], [7, 0.87])
+        self.assertEqual([w["h5"]["self_per_h"], w["d7"]["self_per_h"]], [7, 0.04], "7d over 24 h")
 
     def test_self_share(self):
         r5, start = NOW + 3 * H, 1797789600 - 6 * H  # 12:00Z
         for h in range(7):
-            self.pct(start + h * H - NOW, 10 + h, r5, 50, NOW + 5 * D)
+            self.pct(start + h * H - NOW, 10 + h, r5, 20, NOW + 5 * D)
         for h in range(6):
             self.turn(start + h * H + 1800 - NOW, "other", "claude-opus-5-5", 1000, 0)
-        self.pct(-60, 20, r5, 50, NOW + 5 * D)
+        self.pct(-60, 20, r5, 20, NOW + 5 * D)
         self.turn(-300, "s1", "claude-opus-5-5", 2000, 0)
         r = self.report()
         h5 = r["windows"]["h5"]
         self.assertEqual([r["k"], h5["burn_60m"], h5["self_per_h"], h5["others_per_h"]], [0.001, 4.5, 2, 2.5])
 
+    def test_d7_burn_covers_24_hours(self):
+        self.pct(-D, 5, NOW - 20 * H, 20, NOW + 4 * D)
+        self.pct(-H, 5, NOW + 4 * H, 28, NOW + 4 * D)
+        self.pct(0, 7, NOW + 4 * H, 32, NOW + 4 * D)
+        d7 = self.report()["windows"]["d7"]
+        self.assertEqual([d7["burn"], d7["projected"], d7["verdict"]], [0.5, 80, "go"])
+
+    def test_d7_burn_since_reset_without_older_readings(self):
+        self.pct(0, 7, NOW + 4 * H, 24, NOW + 5 * D)
+        d7 = self.report()["windows"]["d7"]
+        self.assertEqual([d7["burn"], d7["projected"]], [0.5, 84])
+
+    def test_d7_burn_spreads_the_first_day(self):
+        self.pct(0, 7, NOW + 4 * H, 6, NOW + 7 * D - 2 * H)
+        self.assertEqual(self.report()["windows"]["d7"]["burn"], 0.25)
+
+    def last_line(self):
+        return self.run_cli(["--session", "s1"], env=dict(self.env, TZ="UTC")).stdout.splitlines()[-1]
+
+    def test_verdict_names_the_window(self):
+        self.pct(0, 10, NOW + 3 * H, 50, NOW + 5 * D)
+        self.assertEqual(self.last_line(), "verdict: slow down (7d)")
+
+    def test_wait_names_the_window(self):
+        self.pct(0, 99, NOW + 2 * H, 20, NOW + 5 * D)
+        self.assertEqual(self.last_line(), "verdict: wait until 20:06 (5h)")
+
+    def test_5h_about_to_reset_beats_7d_slow_down(self):
+        self.pct(0, 36, NOW + H - 60, 50, NOW + 5 * D)
+        r = self.report()
+        self.assertEqual([r["windows"]["d7"]["verdict"], r["verdict"]], ["slow down", "go"])
+        self.assertEqual(self.last_line(), "verdict: go (5h resets soon, what's left of it is lost)")
+
+    def test_5h_about_to_reset_but_7d_near_cap(self):
+        self.pct(0, 36, NOW + H - 60, 78, NOW + 5 * D)
+        self.assertEqual(self.report()["verdict"], "slow down")
+
     def test_burn_spans_unobserved_gap(self):
-        self.pct(-3 * H, 10, NOW + 2 * H, 50, NOW + 5 * D)
-        self.pct(0, 70, NOW + 2 * H, 50, NOW + 5 * D)
+        self.pct(-3 * H, 10, NOW + 2 * H, 20, NOW + 5 * D)
+        self.pct(0, 70, NOW + 2 * H, 20, NOW + 5 * D)
         r = self.report()
         self.assertEqual([r["windows"]["h5"]["burn_60m"], r["verdict"]], [20, "slow down"])
 
     def test_burn_ignores_stale_low_render(self):
-        self.pct(-2400, 58, NOW + 4 * H, 50, NOW + 5 * D)
-        self.pct(-1200, 60, NOW + 4 * H, 50, NOW + 5 * D)
-        self.pct(-600, 20, NOW + 4 * H, 50, NOW + 5 * D)
-        self.pct(0, 62, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-2400, 58, NOW + 4 * H, 20, NOW + 5 * D)
+        self.pct(-1200, 60, NOW + 4 * H, 20, NOW + 5 * D)
+        self.pct(-600, 20, NOW + 4 * H, 20, NOW + 5 * D)
+        self.pct(0, 62, NOW + 4 * H, 20, NOW + 5 * D)
         h5 = self.report()["windows"]["h5"]
         self.assertEqual([h5["pct"], h5["burn_30m"]], [62, 6])
 
     def test_stale_low_latest_render(self):
-        self.pct(-1200, 60, NOW + 4 * H, 50, NOW + 5 * D)
-        self.pct(0, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-1200, 60, NOW + 4 * H, 20, NOW + 5 * D)
+        self.pct(0, 20, NOW + 4 * H, 20, NOW + 5 * D)
         self.assertEqual(self.report()["windows"]["h5"]["pct"], 60)
 
     def test_self_spreads_long_turn(self):
@@ -365,17 +402,17 @@ class ReportTests(ReportBase):
                          "tail is read, not logged")
 
     def test_text_shows_weekday_for_tomorrow(self):
-        self.pct(0, 22, NOW + 8 * H, 50, NOW + 5 * D)
+        self.pct(0, 22, NOW + 8 * H, 20, NOW + 5 * D)
         p = self.run_cli(["--session", "s1"], env=dict(self.env, TZ="UTC"))
         self.assertIn("resets Mon 02:06", p.stdout)
 
     def test_appends_advice(self):
-        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 22, NOW + 4 * H, 20, NOW + 5 * D)
         self.report()
         self.assertEqual([(a["session"], a["verdict"]) for a in self.kind("advice")], [("s1", "go")])
 
     def test_text_output(self):
-        self.pct(0, 22, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(0, 22, NOW + 4 * H, 20, NOW + 5 * D)
         p = self.run_cli(["--session", "s1"])
         self.assertEqual(p.stdout.splitlines()[-1], "verdict: go")
 
@@ -394,7 +431,7 @@ class ProbeTests(ReportBase):
         self.env.update(PATH=self.bin + os.pathsep + os.environ["PATH"], CLAUDE_USAGE_PROBE="1")
         self.fake(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
             "five_hour": {"utilization": 0.29, "resetsAt": NOW + 4 * H},
-            "seven_day": {"utilization": 0.5, "resetsAt": NOW + 5 * D}}}}))
+            "seven_day": {"utilization": 0.2, "resetsAt": NOW + 5 * D}}}}))
 
     def fake(self, out, code=0):
         with open(f"{self.t}/out", "w") as f:
@@ -409,18 +446,18 @@ class ProbeTests(ReportBase):
 
     def test_logs_percentages(self):
         r = self.report()
-        self.assertEqual([r["verdict"], r["windows"]["h5"]["pct"], r["windows"]["d7"]["pct"]], ["go", 29, 50])
+        self.assertEqual([r["verdict"], r["windows"]["h5"]["pct"], r["windows"]["d7"]["pct"]], ["go", 29, 20])
         self.assertEqual(self.kind("pct"), [{"v": 1, "kind": "pct", "ts": iso(NOW), "machine": "testmac",
                                              "session": "s1", "h5": 29, "h5_resets": NOW + 4 * H,
-                                             "d7": 50, "d7_resets": NOW + 5 * D}])
+                                             "d7": 20, "d7_resets": NOW + 5 * D}])
 
     def test_reuses_a_recent_reading(self):
-        self.pct(-599, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-599, 20, NOW + 4 * H, 20, NOW + 5 * D)
         self.report()
         self.assertEqual(self.calls(), 0)
 
     def test_replaces_an_old_reading(self):
-        self.pct(-600, 20, NOW + 4 * H, 50, NOW + 5 * D)
+        self.pct(-600, 20, NOW + 4 * H, 20, NOW + 5 * D)
         self.assertEqual([self.report()["windows"]["h5"]["burn_60m"], self.calls()], [54, 1])
 
     def test_off_by_default(self):
