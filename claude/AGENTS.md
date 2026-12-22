@@ -8,5 +8,6 @@
 * Before sizing work, run `~/.config/claude/claude-usage` and follow its verdict. `slow down`: fewer parallel subagents, smaller batches. `wait until <time>`: push-notify me why and until when, schedule a wake-up then, re-run and carry on. `unknown`: no limit data, be as careful as for `slow down`. Subagents don't run it. Not installed: read `rate_limits` in `${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-latest.json`
 * Parsing `gh` output: stdout only, never `2>&1` (its stderr hints corrupt the value). An unexpected value is an error, not a state
 * The Bash tool runs zsh: unquoted `$list` stays one word, so a command or loop over it silently finds nothing. Use an array, `${=list}` or `xargs`, and double-check empty results
+* zsh: quote every URL and any argument containing `?`, `*` or `[`; unquoted, zsh globs it and aborts with `no matches found`
 * zsh: never assign `status`, `ARGC`, `LINENO`, `PPID`, `HISTCMD` (read-only, kills the script) or `path`, `argv` (silently breaks `PATH`/arguments); use `run_state`, `dirs`, `args`
 * Never hit a rate limit: run scripted request loops (curl, `xargs -P`, browser `fetch`) sequentially, at least 3 s apart per host, 10 s for search or API endpoints. Prefer one listing (sitemap, index), cache to disk, watch `Retry-After` and `X-RateLimit-*`, stop at the first 429. Most care on my logged-in accounts: a ban hits me
