@@ -53,6 +53,7 @@ Tokens in the caller's context, 2026-12-22:
 | RemoteTrigger answers `create` with the whole prompt three times. | seen 2026-12-22 |
 | `get_run_log` cuts off the end, where the report is. | seen 2026-12-22 |
 | Subagents aren't offered RemoteTrigger, so a cheap one can't be the launcher. | seen 2026-12-22 |
+| A finished session asks to archive itself and stays in the list on claude.ai/code until the user clicks Allow once there; the report has arrived by then. An allow rule in the environment's `~/.claude/settings.json` doesn't skip the prompt, and `claude stop` and `rm` know only local sessions. | seen 2026-12-22 |
 | `claude --cloud` refuses to run without a terminal; in a pseudo-terminal it creates the session and exits. | seen 2026-12-22, version 2.1.354 |
 | A session that waits for a connector's approval counts as idle, and its machine can be taken away with unpushed work. Here it shows as `SILENT`. | docs, read 2026-12-22 |
 | Where Claude's GitHub App isn't installed on the repository, `--cloud` uploads the checkout instead, uncommitted changes included. | docs, read 2026-12-22 |
