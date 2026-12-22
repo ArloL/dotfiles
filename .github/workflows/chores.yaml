@@ -57,6 +57,8 @@ jobs:
       with:
         persist-credentials: false
     - name: Chores
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         /bin/bash -c "$(curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location https://raw.githubusercontent.com/ArloL/chorito/HEAD/run-latest.sh)"
         git diff
