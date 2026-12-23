@@ -448,8 +448,13 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
     cap = 100 - per_s * left
     projected = pct + rate * left / HOUR if rate is not None else None
     k = calibrate(series, turns, t_now) or DEFAULT_K[key]
-    own = sum(units_between(tr, t_now - span, t_now + 1) for tr in turns
-              if tr.get("session") == session) * k * HOUR / span
+    own = siblings = 0
+    for tr in turns:
+        used = units_between(tr, t_now - span, t_now + 1) * k * HOUR / span
+        if tr.get("session") == session:
+            own += used
+        else:
+            siblings += used
     if pct >= cap or (rate and (cap - pct) / rate < 1):
         verdict = "wait"
     elif projected is not None and projected > cap:
@@ -463,7 +468,8 @@ def window(key, rkey, per_s, pcts, turns, t_now, session):
     return {k2: v for k2, v in {
         "pct": pct, "resets": resets, "left_h": r2(left / HOUR), "cap": r2(cap),
         "burn_30m": r2(b30), "burn_60m": r2(b60), "burn": r2(rate), "self_per_h": r2(own),
-        "others_per_h": r2(max(rate - own, 0)) if rate is not None else None,
+        "machine_per_h": r2(siblings),
+        "elsewhere_per_h": r2(max(rate - own - siblings, 0)) if rate is not None else None,
         "projected": r2(projected), "k": k, "verdict": verdict, "until": until,
     }.items() if v is not None}
 
@@ -511,6 +517,8 @@ def advice(report):
         "session": report.get("session"), "verdict": report["verdict"], "until": report.get("until"),
         "h5": h5.get("pct"), "d7": d7.get("pct"), "burn_h5": h5.get("burn_60m"), "burn_d7": d7.get("burn"),
         "self_share": share,
+        "machine_h5": h5.get("machine_per_h"), "elsewhere_h5": h5.get("elsewhere_per_h"),
+        "machine_d7": d7.get("machine_per_h"), "elsewhere_d7": d7.get("elsewhere_per_h"),
     }.items() if v is not None}
 
 
@@ -536,8 +544,9 @@ def format_text(report):
         if "resets" in w:
             left = (w["resets"] - t_now) // 60
             s += "  resets %s (%dh%02dm)" % (when(w["resets"]), left // 60, left % 60)
-        s += "  burn %s  you %s  others %s  %s" % (rate(w.get("burn")), rate(w.get("self_per_h")),
-                                                   rate(w.get("others_per_h")), w["verdict"])
+        s += "  burn %s  you %s  this machine %s  elsewhere %s  %s" % (
+            rate(w.get("burn")), rate(w.get("self_per_h")), rate(w.get("machine_per_h")),
+            rate(w.get("elsewhere_per_h")), w["verdict"])
         if w.get("until"):
             s += " until " + when(w["until"])
         out.append(s)
