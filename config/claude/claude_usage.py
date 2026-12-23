@@ -12,6 +12,7 @@ Overrides: CLAUDE_USAGE_DIR, CLAUDE_USAGE_NOW, CLAUDE_USAGE_MACHINE. Standard li
 """
 
 import bisect
+import glob
 import gzip
 import json
 import math
@@ -191,8 +192,13 @@ def extract_turns(raw_lines, agent_type, flush):
     return consume, turns
 
 
+def offset_dir():
+    # Not under CLAUDE_CONFIG_DIR: accounts share transcripts, so a session can move between them
+    return os.path.join(os.environ.get("CLAUDE_USAGE_DIR") or os.path.expanduser("~/.claude/usage"), ".offsets")
+
+
 def offset_file(transcript):
-    return os.path.join(log_dir(), ".offsets", os.path.basename(transcript).rsplit(".jsonl", 1)[0])
+    return os.path.join(offset_dir(), os.path.basename(transcript).rsplit(".jsonl", 1)[0])
 
 
 def unread_lines(transcript):
@@ -220,10 +226,25 @@ def log_turns(payload):
     if not transcript or not os.path.isfile(transcript):
         return
     # A subagent transcript gets no SessionEnd, so its stop is final
-    flush = event in ("SessionEnd", "SubagentStop")
+    log_transcript(transcript, agent_type, event in ("SessionEnd", "SubagentStop"))
+    if not agent_type:
+        log_subagents(transcript, event == "SessionEnd")
 
-    state_dir = os.path.join(log_dir(), ".offsets")
-    os.makedirs(state_dir, exist_ok=True)
+
+def log_subagents(transcript, flush):
+    """Claude Code fires no SubagentStop for web-fetch agents, so the parent's stop collects what is left."""
+    for path in sorted(glob.glob(os.path.join(glob.escape(transcript[:-len(".jsonl")]), "subagents", "agent-*.jsonl"))):
+        try:
+            with open(path[:-len(".jsonl")] + ".meta.json") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            meta = {}
+        # A foreground agent has ended when its parent stops; a background one may still be writing
+        log_transcript(path, meta.get("agentType") or "subagent", flush or meta.get("requestShape") == "foreground")
+
+
+def log_transcript(transcript, agent_type, flush):
+    os.makedirs(offset_dir(), exist_ok=True)
     state = offset_file(transcript)
     offset, raw = unread_lines(transcript)
     if not raw:

@@ -1,8 +1,10 @@
 """Usage-log tests. Run: python3 -m unittest discover -s config/claude/tests"""
 
+import glob
 import gzip
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -127,6 +129,47 @@ class TurnTests(Base):
         self.assertEqual({k: l.get(k) for k in ["session", "agent", "agent_type", "in", "out", "tools"]},
                          {"session": "s1", "agent": "ag1", "agent_type": "Explore", "in": 3, "out": 30,
                           "tools": {"Grep": 1}})
+
+    def with_subagent(self, shape):
+        """A main transcript with a web-fetch subagent, for which Claude Code fires no SubagentStop."""
+        main, subs = f"{self.t}/s1.jsonl", f"{self.t}/s1/subagents"
+        os.makedirs(subs)
+        shutil.copy(f"{FIX}/main.jsonl", main)
+        shutil.copy(f"{FIX}/agent.jsonl", f"{subs}/agent-ag1.jsonl")
+        with open(f"{subs}/agent-ag1.meta.json", "w") as f:
+            json.dump({"agentType": "web-fetch", "requestShape": shape}, f)
+        return main
+
+    def agent_turns(self):
+        return [(l["agent"], l["agent_type"], l["out"]) for l in self.kind("turn") if "agent_type" in l]
+
+    def test_stop_logs_foreground_subagents_once(self):
+        main = self.with_subagent("foreground")
+        self.stop("Stop", main)
+        self.assertEqual(self.agent_turns(), [("ag1", "web-fetch", 30)])
+        self.stop("SessionEnd", main)
+        self.assertEqual(len(self.agent_turns()), 1)
+
+    def test_background_subagent_flushed_at_session_end(self):
+        main = self.with_subagent("background")
+        self.stop("Stop", main)
+        self.assertEqual(self.agent_turns(), [], "may still be running, last message held back")
+        self.stop("SessionEnd", main)
+        self.assertEqual(self.agent_turns(), [("ag1", "web-fetch", 30)])
+
+    def test_subagent_without_meta_does_not_block(self):
+        main = self.with_subagent("foreground")
+        os.remove(f"{self.t}/s1/subagents/agent-ag1.meta.json")
+        self.stop("SessionEnd", main)
+        self.assertEqual(self.agent_turns(), [("ag1", "subagent", 30)])
+
+    def test_accounts_share_offsets(self):
+        env = dict(self.env, HOME=self.t)
+        del env["CLAUDE_USAGE_DIR"]
+        self.stop("SessionEnd", f"{FIX}/main.jsonl", dict(env, CLAUDE_CONFIG_DIR=f"{self.t}/.claude"))
+        self.stop("SessionEnd", f"{FIX}/main.jsonl", dict(env, CLAUDE_CONFIG_DIR=f"{self.t}/.claude-work"))
+        self.assertEqual(glob.glob(f"{self.t}/.claude/usage/*.jsonl"), [f"{self.t}/.claude/usage/2026-12-20.jsonl"])
+        self.assertEqual(glob.glob(f"{self.t}/.claude-work/usage/*.jsonl"), [], "already logged by the other account")
 
     def test_bad_offset_file_does_not_block(self):
         os.makedirs(f"{self.dir}/.offsets")
