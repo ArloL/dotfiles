@@ -65,7 +65,7 @@ Written when 5h%, 7d% or a reset time differs from the last `pct` line written o
 
 One line per finished turn or subagent run, holding only usage not yet logged for that transcript. Totals over any range are plain sums.
 
-Reading: from a saved byte offset per transcript (`usage/.offsets/<id>`), take assistant lines, dedupe by `message.id` keeping the last occurrence (the transcript writes a message several times while streaming), sum the usage.
+Reading: from a saved byte offset per transcript (`~/.claude/usage/.offsets/<id>`, shared by all accounts because they share transcripts), take assistant lines, dedupe by `message.id` keeping the last occurrence (the transcript writes a message several times while streaming), sum the usage.
 
 | Field | Source in transcript lines |
 |---|---|
@@ -86,6 +86,8 @@ Reading: from a saved byte offset per transcript (`usage/.offsets/<id>`), take a
 | `tools` | count of `tool_use` blocks by tool name, e.g. `{"Bash":4,"Read":2}` |
 
 If a turn uses more than one model, write one line per model.
+
+Claude Code fires no `SubagentStop` for `web-fetch` agents (tested 2026-12-23, 2.1.357), so the parent's `Stop` and `SessionEnd` also log what is unread in `<session>/subagents/`.
 
 ### `advice` (from `claude-usage`)
 
