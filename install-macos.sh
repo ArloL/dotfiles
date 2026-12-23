@@ -168,6 +168,12 @@ setupClaude() {
 
     # setup symlinks for claude
     createSymlinks "${scriptPath}/claude" "${claudeDir}" "${backupDir}" 0 claudeFiles[@]
+
+    # cclogged by a fixed path: a mise shim can refuse to run in a project with an untrusted mise.toml
+    mkdir -p "${HOME}/.local/bin"
+    ln -sfn \
+        "${HOME}/.local/share/mise/installs/github-arlol-cclogged/latest/cclogged" \
+        "${HOME}/.local/bin/cclogged"
 }
 
 setupServices() {

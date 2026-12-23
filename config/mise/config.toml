@@ -2,6 +2,7 @@
 aws = { version = "2.44.1", symlink_bins = "true" }
 azure = { version = "2.94.1", dependency_prereleases = "allow", with = ["pip"], uvx_args = "--python 3.13" }
 "github:ArloL/drifty" = "2612.0.133"
+"github:Arlol/cclogged" = "2612.0.101"
 "github:Arlol/chorito" = "2612.0.141"
 go = "1.27.5"
 "go:actionlint.kjanat.dev/cmd/actionlint" = "1.17.1"
