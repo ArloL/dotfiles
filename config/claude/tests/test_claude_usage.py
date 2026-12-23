@@ -369,7 +369,38 @@ class ReportTests(ReportBase):
         self.turn(-300, "s1", "claude-opus-5-5", 2000, 0)
         r = self.report()
         h5 = r["windows"]["h5"]
-        self.assertEqual([r["k"], h5["burn_60m"], h5["self_per_h"], h5["others_per_h"]], [0.001, 4.5, 2, 2.5])
+        self.assertEqual([r["k"], h5["burn_60m"], h5["self_per_h"], h5["machine_per_h"], h5["elsewhere_per_h"]],
+                         [0.001, 4.5, 2, 1, 1.5])
+
+    def split(self):
+        """5h rises 6% in the last hour: 2 from this session, 3 from others on this machine."""
+        self.history()
+        self.pct(-H, 16, NOW + 3 * H, 20, NOW + 5 * D)
+        self.pct(0, 22, NOW + 3 * H, 20, NOW + 5 * D)
+        self.turn(-300, "s1", "claude-opus-5-5", 2000, 0)
+        self.turn(-300, "s2", "claude-opus-5-5", 2000, 0)  # history() has another 1000 in this hour
+
+    def test_splits_burn_by_origin(self):
+        self.split()
+        h5 = self.report()["windows"]["h5"]
+        self.assertEqual([h5[k] for k in ["burn", "self_per_h", "machine_per_h", "elsewhere_per_h"]], [6, 2, 3, 1])
+
+    def test_elsewhere_is_never_negative(self):
+        self.split()
+        self.turn(-300, "s2", "claude-opus-5-5", 9000, 0)
+        self.assertEqual(self.report()["windows"]["h5"]["elsewhere_per_h"], 0)
+
+    def test_text_shows_split(self):
+        self.split()
+        self.assertIn("burn 6%/h  you 2%/h  this machine 3%/h  elsewhere 1%/h",
+                      self.run_cli(["--session", "s1"]).stdout.splitlines()[0])
+
+    def test_advice_keeps_split(self):
+        self.split()
+        d7 = self.report()["windows"]["d7"]
+        a = self.kind("advice")[-1]
+        self.assertEqual([a["machine_h5"], a["elsewhere_h5"]], [3, 1])
+        self.assertEqual([a["machine_d7"], a["elsewhere_d7"]], [d7["machine_per_h"], d7["elsewhere_per_h"]])
 
     def test_d7_burn_covers_24_hours(self):
         self.pct(-D, 5, NOW - 20 * H, 20, NOW + 4 * D)

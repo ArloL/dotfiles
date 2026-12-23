@@ -16,7 +16,7 @@ Secondary: keep enough history for later analysis (which projects, models, effor
 ## Non-goals
 
 - A server, or syncing logs between machines
-- Seeing claude.ai or phone usage: it only appears as the unexplained remainder ("others")
+- Seeing claude.ai or phone usage: it only appears in the unexplained remainder ("elsewhere")
 - Cloud sessions in this change: their settings come from a separate setup repo (`~/arlo-setup`); see "Cloud sessions"
 - Prompt or response content
 
@@ -34,11 +34,11 @@ Secondary: keep enough history for later analysis (which projects, models, effor
 
 ## Approaches
 
-1. **Self versus the rest (chosen).** Each machine logs its own sessions and the account percentage; an agent computes its own usage and attributes the remaining percentage movement to "others". No sync, works per machine.
+1. **Self versus the rest (chosen).** Each machine logs its own sessions and the account percentage; an agent computes its own usage and attributes the remaining percentage movement to its other sessions and to "elsewhere". No sync, works per machine.
 2. Read every session from the cloud session API. Full per-session breakdown, but only cloud agents have the tools, a page of events can be 65 KB, and Mac sessions report cost as 0. Kept as an optional future "who is using it" check.
 3. A shared log in iCloud Drive. Cloud sessions can't reach it and syncing adds conflicts. Dropped.
 
-A self-hosted backend was considered and deferred: it doesn't answer "should I wait" better, and the record format below is ready for it if "others" turns out too large to act on.
+A self-hosted backend was considered and deferred: it doesn't answer "should I wait" better, and the record format below is ready for it if "elsewhere" turns out too large to act on.
 
 ## Storage
 
@@ -91,7 +91,7 @@ Claude Code fires no `SubagentStop` for `web-fetch` agents (tested 2026-12-23, 2
 
 ### `advice` (from `claude-usage`)
 
-Each verdict it gives: `session`, `verdict`, `h5`, `d7`, burn rates, `self_share`, `until` (if waiting). Lets later analysis check whether pacing worked.
+Each verdict it gives: `session`, `verdict`, `h5`, `d7`, burn rates, `self_share`, `machine_*` and `elsewhere_*` (%/h per window), `until` (if waiting). Lets later analysis check whether pacing worked.
 
 ## `claude-usage`
 
@@ -102,7 +102,7 @@ Reports:
 - Current 5h% and 7d% and time to each reset
 - Burn rate in %/h from `pct` lines: 5h over the last hour; 7d over the last 24 hours, or the average since its reset, so nights count
 - Own usage over the same span: this session plus its subagents, in cost-weighted units (tokens weighted by list price per model: cache reads cheap, output expensive)
-- Own share of the percentage movement, and "others" as the rest
+- Own share of the percentage movement, "this machine" (its other sessions on the account) and "elsewhere" as the rest: other machines, cloud sessions, claude.ai, and turns still running in other sessions here
 - Projected time to 100% for each window versus its reset
 - Verdict: `go`, `slow down`, or `wait until <local time>`; the stricter of the 5h and 7d results wins
 
@@ -113,7 +113,7 @@ Cap: agents may use a window up to `100% − reserve`, where the reserve shrinks
 - 7d: 1.5% per day left until reset (Friday ≈ 95.5%, Saturday ≈ 97%, Sunday ≈ 98.5%)
 - 5h: 1% per hour left (95% at window start, 99% in the last hour)
 
-Verdicts compare the projected percentage at reset against the cap: `go` if it stays under, `slow down` if it crosses but the cap isn't reached within the next hour, `wait until <reset>` if the cap is already reached or will be within the hour (thresholds within this are the builder's call). The 1.5% may later be replaced by the measured "others" share per day.
+Verdicts compare the projected percentage at reset against the cap: `go` if it stays under, `slow down` if it crosses but the cap isn't reached within the next hour, `wait until <reset>` if the cap is already reached or will be within the hour (thresholds within this are the builder's call). The 1.5% may later be replaced by the measured "elsewhere" share per day.
 
 Converting units to percent: estimate `k` (% per unit) from past hours on this machine as a lower envelope (hours where local usage explains the most movement), since other machines and claude.ai only add movement. A false `wait` stalls unattended work until the reset, so err towards `go`.
 
@@ -147,5 +147,5 @@ Installed by `claude-code-web-environment-setup`, which sets `CLAUDE_USAGE_PROBE
 
 ## Later
 
-- A server receiving these lines unchanged, if "others" is too large to act on
+- A server receiving these lines unchanged, if "elsewhere" is too large to act on
 - Rolling old days into hourly totals if a year of files ever gets slow
