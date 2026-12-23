@@ -5,7 +5,7 @@ set -o nounset
 
 input=$(cat)
 printf '%s' "$input" > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-latest.json"
-printf '%s' "$input" | python3 "$(dirname "$0")/claude_usage.py" pct >/dev/null 2>&1 || true
+printf '%s' "$input" | "${HOME}/.local/bin/cclogged" pct >/dev/null 2>&1 || true
 
 NOW=$(date +%s)
 

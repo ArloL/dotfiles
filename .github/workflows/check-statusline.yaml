@@ -1,4 +1,4 @@
-name: Check Claude usage log
+name: Check Claude status line
 
 on:
   push:
@@ -6,13 +6,13 @@ on:
     - main
     paths:
     - config/claude/**
-    - .github/workflows/check-claude-usage.yaml
+    - .github/workflows/check-statusline.yaml
   pull_request:
     branches:
     - main
     paths:
     - config/claude/**
-    - .github/workflows/check-claude-usage.yaml
+    - .github/workflows/check-statusline.yaml
   workflow_dispatch:
 permissions: {}
 
