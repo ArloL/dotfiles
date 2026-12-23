@@ -34,7 +34,7 @@ if hash mise 2>/dev/null; then
     MISE_NOT_FOUND_AUTO_INSTALL=false mise install
     # as in the install scripts: the hooks pulled above call this path
     mkdir -p ~/.local/bin
-    ln -sfn ~/.local/share/mise/installs/github-arlol-cclogged/latest/cclogged ~/.local/bin/cclogged
+    ln -sfn ~/.local/share/mise/installs/github-arlo-l-cclogged/latest/cclogged ~/.local/bin/cclogged
     mise prune --yes
 fi
 
