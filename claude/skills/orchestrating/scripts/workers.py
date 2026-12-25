@@ -170,7 +170,7 @@ def moves_in(command, cwd=None):
     return out
 
 
-HANDOVER = re.compile(r'take over\b.*?from the session named "([^"]+)"')
+HANDOVER = re.compile(r"""from\s+the\s+session\s+named\s+["'“‘](.+?)["'”’](?!\w)""")  # an apostrophe in the name doesn't end it
 NAMES = {"custom-title": "customTitle", "agent-name": "agentName", "ai-title": "aiTitle"}
 OLD_LOGS = {}
 
@@ -190,7 +190,7 @@ def session_in(log):
     if OLD_LOGS.get(log, (0,))[0] != changed:
         start, names, before, made = None, set(), None, []
         for line in log.read_text(errors="replace").splitlines():
-            if start and not any(s in line for s in ('"tool_use"', "from the session named", 'Title"', '"agentName"')):
+            if start and not any(s in line for s in ('"tool_use"', "named", 'Title"', '"agentName"')):
                 continue
             try:
                 entry = json.loads(line)
