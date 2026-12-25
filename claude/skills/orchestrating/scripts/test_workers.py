@@ -45,8 +45,10 @@ class Case(unittest.TestCase):
         path.write_text("".join(json.dumps(e) + "\n" for e in entries))
 
     def run_script(self, *args):
-        env = {**os.environ, "HOME": str(self.home)}
-        env.pop("CLAUDE_CONFIG_DIR", None)
+        # never the real `lease`, nor its state
+        env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"}
+        for name in ("CLAUDE_CONFIG_DIR", "LEASE_STATE", "LEASE_CONFIG"):
+            env.pop(name, None)
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], env=env, capture_output=True,
                               text=True, timeout=60, check=True).stdout
 
@@ -158,11 +160,84 @@ class Repositories(Case):
         self.assertIn("3 times: gh pr merge 12 in o/a", out)
 
 
+def lease(resource="screen", left=1200, session="s", **more):
+    return {"resource": resource, "session": session, "worker": None, "name": "me", "why": "the tests",
+            "until": "u1", "seconds_left": left, **more}
+
+
+class Leases(Case):
+    def fake(self, body):
+        path = self.home / "bin/lease"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"#!{sys.executable}\n{body}\n")
+        path.chmod(0o755)
+
+    def state(self, *leases, requests=(), queue=()):
+        self.fake(f"print({json.dumps({'leases': leases, 'requests': requests, 'queue': queue})!r})")
+
+    def wait(self):
+        return self.run_script("--session", "s", "--wait", "--deadline", "0")
+
+    def assert_woke(self, text):
+        out = self.wait()
+        self.assertIn(text, out)
+        self.assertNotIn("time is up", out)
+
+    def test_lines(self):
+        self.state(lease(), lease("xcode", session="other"), lease("simulator", worker="w1"))
+        out = self.run_script("--session", "s")
+        self.assertIn("screen, 20 min left, for the tests  ok", out)
+        self.assertIn("simulator (worker w1)", out)
+        self.assertNotIn("xcode", out)
+
+    def test_running_out_wakes_once(self):
+        self.state(lease(left=181))
+        self.assertIn("time is up", self.wait())
+        self.state(lease(left=180))
+        self.assert_woke("! extend or release it")
+        self.state(lease(left=-120))
+        again = self.wait()
+        self.assertIn("overdue by 2 min", again)
+        self.assertIn("time is up", again)
+        self.state(lease(left=60, until="u2"))
+        self.assert_woke("! extend or release it")
+
+    def test_looking_is_not_waking(self):
+        self.state(lease(left=-60))
+        self.run_script("--session", "s")
+        self.assert_woke("! extend or release it")
+
+    def test_request_wakes_once(self):
+        ask = {"resource": "screen", "why": "a demo", "by": {"name": "other", "session": "o"}, "since": "t1"}
+        self.state(lease(), requests=[ask, {**ask, "resource": "xcode"}])
+        self.assert_woke("! other wants screen, for a demo: finish the step and release, move to the cloud, "
+                         "or answer with a new time")
+        self.assertIn("time is up", self.wait())
+        self.state(lease(), requests=[{**ask, "since": "t2", "by": None}])
+        self.assert_woke("! the owner wants screen")
+
+    def test_waiter_in_the_queue_asks(self):
+        self.state(lease(), queue=[{"needs": {"screen": 1}, "why": "a build", "name": None, "session": "o", "since": "t"}])
+        self.assert_woke("! o wants screen, for a build")
+
+    def test_broken_lease_is_one_line(self):
+        for body, said in ((None, "No such file"), ("raise SystemExit('lease: state is broken')", "state is broken"),
+                           ("print('nonsense')", "Expecting value"), ("import time; time.sleep(30)", "timed out")):
+            with self.subTest(said=said):
+                if body:
+                    self.fake(body)
+                out = self.wait()
+                self.assertEqual(1, sum(x.startswith("lease ") for x in out.splitlines()), out)
+                self.assertIn(said, out)
+                self.assertIn("time is up", out)
+
+
 class Help(Case):
     def test_help(self):
         out = " ".join(self.run_script("--help").split())
         self.assertIn("goes quiet without having ended", out)
         self.assertIn("an ended subagent needs none", out)
+        self.assertIn("a lease of the session is running out or asked for", out)
         self.assertIn("the same move a third time in one repository", out)
 
 
