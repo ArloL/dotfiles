@@ -72,8 +72,8 @@ Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_
 2. Start it from the project's checkout, named after the direction, with the next number (its first session is NAME-01):
 
 ```bash
-claude --bg --model claude-opus-5-6 --name NAME-NN \
-  --add-dir ~/Developer/orchestrators/NAME -- "PROMPT"
+claude --bg --model claude-opus-5-6 \
+  --name NAME-NN -- "PROMPT"
 ```
 
    PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then tell YOURS by SendMessage that you have taken over." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
