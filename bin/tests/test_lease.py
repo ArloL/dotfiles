@@ -147,6 +147,20 @@ class Taking(Case):
         self.time += 6 * MINUTE
         self.assertEqual(self.take("b", "--need", "memory=1G")[0], 0)
 
+    def test_memory_is_promised_only_while_the_work_grows(self):
+        self.free = 6.1
+        self.take("a", "--need", "memory=3G")
+        self.take("b", "--need", "memory=2G")
+        self.time += 29
+        self.assertIn("5G just promised", self.take("c", "--need", "memory=3G")[1])
+        self.time += 1  # what they use is missing from the free memory by now
+        self.free = 3.9
+        self.assertIn("3.9G really free, less 1G reserve; 3G wanted", self.take("c", "--need", "memory=3G")[1])
+        self.free = 4
+        self.assertEqual(self.take("c", "--need", "memory=3G")[0], 0)
+        self.free = 12
+        self.assertEqual(self.take("a", "--need", "memory=3G", "--worker", "late")[0], 75)  # what may grow yet stays within 10G
+
     def test_at_the_same_moment(self):
         (self.home / "config.json").write_text('{"owner_minutes": 0}')
         for _ in range(5):
