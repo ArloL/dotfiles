@@ -14,8 +14,6 @@ from pathlib import Path
 
 PROJECTS = Path.home() / ".claude/projects"
 USAGE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "statusline-latest.json"
-ORCHESTRATOR = "orchestrator/PROMPT.md and follow it"
-SKILL = "orchestrating"
 READS = {"view", "list", "diff", "checks", "status", "watch", "download", "listen"}
 COMPACTED = "This session is being continued"
 
@@ -172,49 +170,55 @@ def moves_in(command, cwd=None):
     return out
 
 
+HANDOVER = re.compile(r'take over\b.*?from the session named "([^"]+)"')
+NAMES = {"custom-title": "customTitle", "agent-name": "agentName", "ai-title": "aiTitle"}
 OLD_LOGS = {}
 
 
-def starts_orchestrator(entry):
-    """Whether this is a person's (or `claude`'s) prompt that makes a session an orchestrator; file contents and reports don't count."""
+def predecessor_in(entry):
+    """The session that a person's (or `claude`'s) prompt says to take over from; file contents and reports don't count."""
     if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary") \
             or (entry.get("origin") or {}).get("kind", "human") != "human":
-        return False
-    text = text_of(entry["message"]["content"]).strip()
-    return (ORCHESTRATOR in text or text.startswith(f"Use the skill {SKILL}")
-            or bool(re.match(rf"<command-.*?<command-name>/?([\w-]+:)?{SKILL}<", text, re.S)))
+        return None
+    found = HANDOVER.search(text_of(entry["message"]["content"]))
+    return found and found[1]
 
 
-def repeated_moves(since, times=3):
-    """Moves made `times` times or more since then, by this orchestrator and those before it, as a handover hides them from each."""
-    seen = {}
-    for log in PROJECTS.glob("*/*.jsonl"):
-        changed = log.stat().st_mtime
-        if changed < since.timestamp():
-            continue
-        if OLD_LOGS.get(log, (0,))[0] != changed:
-            made, ours = [], False
-            for line in log.read_text(errors="replace").splitlines():
-                if '"tool_use"' not in line and SKILL[:-3] not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                    ours = ours or starts_orchestrator(entry)
-                    when = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
-                    blocks = entry["message"]["content"]
-                except (ValueError, KeyError, TypeError):
-                    continue
-                for b in blocks:
-                    if not isinstance(b, dict) or b.get("type") != "tool_use":
-                        continue
-                    if b.get("name") == "Skill":
-                        ours = ours or str(b["input"].get("skill")).split(":")[-1] == SKILL
-                    if b.get("name") == "Bash":
-                        made += [(when, m) for m in moves_in(b["input"].get("command", ""), entry.get("cwd"))]
-            OLD_LOGS[log] = (changed, made if ours else [])
-        for when, move in OLD_LOGS[log][1]:
+def session_in(log):
+    """A session's start, the names it has had, the name of the one it took over from, and its moves; read again only once the log changes."""
+    changed = log.stat().st_mtime
+    if OLD_LOGS.get(log, (0,))[0] != changed:
+        start, names, before, made = None, set(), None, []
+        for line in log.read_text(errors="replace").splitlines():
+            if start and not any(s in line for s in ('"tool_use"', "from the session named", 'Title"', '"agentName"')):
+                continue
+            try:
+                entry = json.loads(line)
+                names.add(entry.get(NAMES.get(entry.get("type"))))
+                when = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+                start = start or when
+                before = before or predecessor_in(entry)
+                blocks = entry["message"]["content"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash":
+                    made += [(when, m) for m in moves_in(b["input"].get("command", ""), entry.get("cwd"))]
+        OLD_LOGS[log] = (changed, (start, names, before, made))
+    return OLD_LOGS[log][1]
+
+
+def repeated_moves(own, since, times=3):
+    """Moves made `times` times or more since then, by this orchestrator and those before it, as a handover hides them from each. A name used twice means the session started last before the one that took over; a chain ends at a log untouched since then."""
+    recent = [session_in(log) for log in PROJECTS.glob("*/*.jsonl") if log.stat().st_mtime >= since.timestamp()]
+    seen, session = {}, session_in(own)
+    while session:
+        start, _, before, made = session
+        for when, move in made:
             if when >= since:
                 seen.setdefault(move, []).append(when)
+        session = max((s for s in recent if before and before in s[1] and s[0] and s[0] < start),
+                      key=lambda s: s[0], default=None)
     return {m: sorted(w) for m, w in seen.items() if len(w) >= times}
 
 
@@ -265,7 +269,7 @@ def main():
             failed_polls = failed_polls + 1 if polled is None else 0
             red = polled if polled is not None else red
         since = a.answered or datetime.now(timezone.utc) - timedelta(hours=6)
-        again = repeated_moves(since)
+        again = repeated_moves(own, since)
         claims = leases(a.session)
         due = {key for _, key in claims if key} - woken
         flagged = full or bool(again) or bool(due) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)

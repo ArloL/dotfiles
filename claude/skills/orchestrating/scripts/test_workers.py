@@ -29,7 +29,6 @@ DONE = entry("assistant", [{"type": "text", "text": "done"}], stop="end_turn")
 BACKGROUND = [use("Bash"), result(toolUseResult={"backgroundTaskId": "b1"})]
 NOTICE = entry("user", "<task-notification><task-id>b1</task-id><status>completed</status></task-notification>",
                origin={"kind": "task-notification"})
-RERUNS = [use("Bash", command="gh run rerun 123")] * 3
 
 
 class Case(unittest.TestCase):
@@ -94,32 +93,75 @@ class Ended(Case):
                 self.assert_flagged(entries)
 
 
+def named(name, kind="custom-title", key="customTitle"):
+    return {"type": kind, key: name}
+
+
+def takes_over(name, minutes=60, **more):
+    return entry("user", f'Use the skill orchestrating. You take over cycle 02 from the session named "{name}"; '
+                         "now.md has the state.", minutes, **more)
+
+
+def reruns(*minutes):
+    return [{**use("Bash", command="gh run rerun 123"), "timestamp": (NOW - timedelta(minutes=m)).isoformat()}
+            for m in minutes]
+
+
 class Moves(Case):
-    def moves(self, first):
-        self.log("old.jsonl", first + [{**e, "timestamp": NOW.isoformat()} for e in RERUNS])
+    """Session `s` is the orchestrator that asks."""
+    def moves(self):
         return self.run_script("--session", "s")
 
-    def test_earlier_sessions_are_recognised(self):
-        for first in (entry("user", "Use the skill orchestrating. You take over cycle 2."),
-                      entry("user", "Read orchestrator/PROMPT.md and follow it.", origin={"kind": "human"}),
-                      entry("user", "<command-message>orchestrating</command-message>\n"
-                                    "<command-name>/orchestrating</command-name>"),
-                      use("Skill", skill="orchestrating")):
-            with self.subTest(first=first):
-                self.assertIn("3 times: gh run rerun", self.moves([first]))
+    def test_another_direction_does_not_count(self):
+        self.log("s.jsonl", [named("a-01"), entry("user", "Use the skill orchestrating. New direction: a.")])
+        self.log("b1.jsonl", [named("b-01"), entry("user", "Use the skill orchestrating. New direction: b.", 90),
+                              use("Skill", skill="orchestrating"), *reruns(50, 40)])
+        self.log("b2.jsonl", [named("b-02"), takes_over("b-01", 30), *reruns(20, 10)])
+        self.assertNotIn("times:", self.moves())
 
-    def test_mentions_do_not_count(self):
-        phrase = "orchestrator/PROMPT.md and follow it. Use the skill orchestrating."
+    def test_own_moves_count_without_a_predecessor(self):
+        self.log("s.jsonl", [entry("user", "Read orchestrator/PROMPT.md and follow it"), *reruns(3, 2, 1)])
+        self.assertIn("3 times: gh run rerun", self.moves())
+
+    def test_handover_chain_counts_together(self):
+        self.log("one.jsonl", [named("a-01"), entry("user", "Use the skill orchestrating.", 90), *reruns(80)])
+        self.log("two.jsonl", [named("a-02"), takes_over("a-01", 70), *reruns(60)])
+        self.log("s.jsonl", [named("a-03"), takes_over("a-02", 50), *reruns(40)])
+        self.assertIn("3 times: gh run rerun", self.moves())
+
+    def test_name_changes_at_the_handover(self):
+        for name in (named("old-45"), named("old-45", "agent-name", "agentName"), named("old-45", "ai-title", "aiTitle")):
+            with self.subTest(name=name):
+                self.log("old.jsonl", [name, entry("user", "Read the draft.", 90), *reruns(80, 70)])
+                self.log("s.jsonl", [named("new-01"), entry(
+                    "user", 'Use the skill orchestrating. You take over cycle 01 of the direction "x; y" from the session '
+                            'named "old-45".', 60, origin={"kind": "human"}), *reruns(50)])
+                self.assertIn("3 times: gh run rerun", self.moves())
+
+    def test_reused_name_is_the_last_one_started_before(self):
+        self.log("s.jsonl", [named("a-02"), takes_over("a-01", 60)])
+        self.log("older.jsonl", [named("a-01"), entry("user", "hi", 200), *reruns(9, 8, 7)])
+        self.log("later.jsonl", [named("a-01"), entry("user", "hi", 50), *reruns(9, 8, 7)])
+        self.log("right.jsonl", [named("a-01"), entry("user", "hi", 90), *reruns(80, 70)])
+        self.assertNotIn("times:", self.moves())
+        self.log("right.jsonl", [named("a-01"), entry("user", "hi", 90), *reruns(80, 70, 65)])
+        self.assertIn("3 times: gh run rerun", self.moves())
+
+    def test_mentions_do_not_hand_over(self):
+        self.log("old.jsonl", [named("a-01"), entry("user", "hi", 90), *reruns(80, 70, 65)])
+        phrase = takes_over("a-01")["message"]["content"]
         for first in (entry("user", [{"type": "tool_result", "tool_use_id": "r", "content": phrase}]),
-                      entry("user", phrase, isMeta=True),
-                      entry("user", phrase, origin={"kind": "task-notification"}),
+                      takes_over("a-01", isMeta=True), takes_over("a-01", isCompactSummary=True),
+                      takes_over("a-01", origin={"kind": "task-notification"}),
                       entry("assistant", [{"type": "text", "text": phrase}]),
-                      use("Bash", command=f"grep '{phrase}' x")):
+                      use("Bash", command=f"claude --bg '{phrase}'")):
             with self.subTest(first=first):
-                self.assertNotIn("times:", self.moves([first]))
+                self.log("s.jsonl", [first])
+                self.assertNotIn("times:", self.moves())
 
     def test_message(self):
-        out = self.moves([entry("user", "Read orchestrator/PROMPT.md and follow it")])
+        self.log("s.jsonl", reruns(3, 2, 1))
+        out = self.moves()
         self.assertNotIn("wiki", out)
         self.assertIn("what do the tries share? Answer in the cycle's log, then --answered", out)
 
