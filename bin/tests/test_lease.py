@@ -130,6 +130,15 @@ class Taking(Case):
         with self.assertRaises(lease.Error):
             self.take("c", "--need", "memory=11G")
 
+    def test_memory_as_a_name(self):
+        self.assertEqual(self.take("a", "xcode", "memory=3G")[0], 0)
+        self.assertEqual({x["resource"]: x["amount"] for x in self.state()["leases"]}, {"xcode": 1, "memory": 3})
+        for args in (["memory=3G", "--need", "memory=3G"], ["memory", "--need", "memory=3G"], ["memory", "memory=3G"]):
+            with self.assertRaisesRegex(lease.Error, "memory is named twice: write memory=4G or --need memory=4G, once"):
+                self.take("b", *args)
+        with self.assertRaisesRegex(lease.Error, "memory is an amount: --need memory=4G"):
+            self.take("b", "memory")
+
     def test_memory_really_free(self):
         self.free = 4.5
         self.assertIn("4.5G really free", self.take("a", "--need", "memory=4G")[1])

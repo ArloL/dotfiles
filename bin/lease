@@ -386,12 +386,17 @@ def print_requests(state, me):
 # --- commands ---
 
 def needed(a, config):
-    needs = {}
+    needs, inline = {}, [n for n in a.names if "=" in n]
+    for name in config["amounts"]:
+        forms = [t.partition("=")[0] for t in [*a.names, *a.need]]
+        if forms.count(name) > 1 and name in (t.partition("=")[0] for t in a.names):
+            raise Error(f"{name} is named twice: write {name}=4G or --need {name}=4G, once")
     for name in a.names:
         if name in config["amounts"]:
             raise Error(f"{name} is an amount: --need {name}=4G")
-        needs[name] = 1
-    for text in a.need:
+        if name not in inline:
+            needs[name] = 1
+    for text in [*a.need, *inline]:
         name, _, amount = text.partition("=")
         if name not in config["amounts"]:
             raise Error(f"--need takes {', '.join(sorted(config['amounts']))}, as in memory=4G")
