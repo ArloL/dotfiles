@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""The orchestrator and its subagents, from their logs on disk, and red runs on a repo's main. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a run on main goes red, the orchestrator makes the same move a third time, or time is up."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+PROJECTS = Path.home() / ".claude/projects"
+USAGE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "statusline-latest.json"
+ORCHESTRATOR = "orchestrator/PROMPT.md and follow it"
+SKILL = "orchestrating"
+READS = {"view", "list", "diff", "checks", "status", "watch", "download", "listen"}
+COMPACTED = "This session is being continued"
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    return " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+def read(log):
+    """A worker has ended if its log closes on a delivered SubagentHandback, or on end_turn with no background task still unreported."""
+    calls, compactions, context, last, said = set(), 0, 0, None, ""
+    ended, handbacks, pending = False, set(), set()
+    for line in log.read_text(errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:  # the line being written
+            continue
+        last = entry.get("timestamp") or last
+        if entry.get("type") != "assistant" and "<status>" in line:
+            pending -= set(re.findall(r"<task-id>([\w-]+)</task-id>", line))
+        result = entry.get("toolUseResult")
+        if isinstance(result, dict):
+            pending |= {result.get("backgroundTaskId"), "timeoutMs" in result and result.get("taskId"),
+                        result.get("isAsync") and result.get("agentId")} - {None, False}
+            pending.discard(result.get("task_id"))  # stopped
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        text = text_of(message.get("content")).strip()
+        blocks = [b for b in message.get("content") or [] if isinstance(b, dict)]
+        if entry.get("type") == "user":
+            ended = any(b.get("type") == "tool_result" and b.get("tool_use_id") in handbacks and not b.get("is_error")
+                        for b in blocks)
+        if entry.get("type") == "user" and text.startswith(COMPACTED):
+            compactions += 1
+        if entry.get("type") == "assistant":
+            calls.add(message.get("id"))
+            usage = message.get("usage") or {}
+            context = sum(usage.get(k) or 0 for k in
+                          ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")) or context
+            said = text or said
+            handbacks |= {b.get("id") for b in blocks if b.get("name") == "SubagentHandback"}
+            ended = message.get("stop_reason") == "end_turn" and not pending
+    quiet = 0
+    if last:
+        then = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        quiet = (datetime.now(timezone.utc) - then).total_seconds() / 60
+    return {"id": log.stem.removeprefix("agent-"), "calls": len(calls), "compactions": compactions,
+            "context": context, "quiet": quiet, "ended": ended, "said": " ".join(said.split())[:100]}
+
+
+def usage():
+    """Percent used and reset time per window, and the minutes since the file was written. A window that has reset counts as empty."""
+    try:
+        limits = json.loads(USAGE.read_text()).get("rate_limits") or {}
+        age = (time.time() - USAGE.stat().st_mtime) / 60
+    except (OSError, ValueError):
+        return None, 0
+    return {name: (w["used_percentage"], w["resets_at"]) if w["resets_at"] > time.time() else (0, 0)
+            for name, w in limits.items() if "used_percentage" in w and "resets_at" in w}, age
+
+
+def red_runs(repo, ignore, settle=10):
+    """The newest run of each workflow on main, where it ended red over `settle` minutes ago (time for an automatic rerun to start). None if gh failed."""
+    try:
+        out = subprocess.run(["gh", "run", "list", "--repo", repo, "--branch", "main", "--limit", "100", "--json",
+                              "databaseId,workflowName,event,status,conclusion,updatedAt,headSha"],
+                             capture_output=True, text=True, timeout=60)
+        runs = json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        runs = None
+    if not isinstance(runs, list):
+        return None
+    newest, now = {}, datetime.now(timezone.utc)
+    for r in runs:  # newest first
+        newest.setdefault(r["workflowName"], r)
+    return [r for r in newest.values()
+            if r["status"] == "completed" and r["conclusion"] in ("failure", "timed_out", "startup_failure")
+            and not any(str(r["databaseId"]).startswith(i) for i in ignore)
+            and (now - datetime.fromisoformat(r["updatedAt"].replace("Z", "+00:00"))).total_seconds() > settle * 60]
+
+
+def moves_in(command):
+    """What a shell command asks of GitHub or a new worker, so that the same move reads the same: every rerun is one move, whatever its run."""
+    command = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?\n\2\b", "", command, flags=re.S)  # a heredoc is text, not commands
+    command = re.sub(r"\s(?:--repo|-R)[ =]\S+|\s\d?>&?\s*\S+", "", command)
+    out = set()
+    for noun, verb, rest in re.findall(r"\bgh (\w+) ([a-z-]+)([^;|&\n]*)", command):
+        if verb == "rerun":
+            out.add(f"gh {noun} rerun")
+        elif verb not in READS and noun != "api" and re.search(r"\d{2}|--ref", rest):
+            out.add(f"gh {noun} {verb} {' '.join(rest.split())}")
+    for brief in re.findall(r"cloud\.py run\b[^;\n]*?--brief \S*?([\w-]+)\.md", command):
+        out.add("job " + re.sub(r"-\d$", "", brief))
+    return out
+
+
+OLD_LOGS = {}
+
+
+def starts_orchestrator(entry):
+    """Whether this is a person's (or `claude`'s) prompt that makes a session an orchestrator; file contents and reports don't count."""
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary") \
+            or (entry.get("origin") or {}).get("kind", "human") != "human":
+        return False
+    text = text_of(entry["message"]["content"]).strip()
+    return (ORCHESTRATOR in text or text.startswith(f"Use the skill {SKILL}")
+            or bool(re.match(rf"<command-.*?<command-name>/?([\w-]+:)?{SKILL}<", text, re.S)))
+
+
+def repeated_moves(since, times=3):
+    """Moves made `times` times or more since then, by this orchestrator and those before it, as a handover hides them from each."""
+    seen = {}
+    for log in PROJECTS.glob("*/*.jsonl"):
+        changed = log.stat().st_mtime
+        if changed < since.timestamp():
+            continue
+        if OLD_LOGS.get(log, (0,))[0] != changed:
+            made, ours = [], False
+            for line in log.read_text(errors="replace").splitlines():
+                if '"tool_use"' not in line and SKILL[:-3] not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    ours = ours or starts_orchestrator(entry)
+                    when = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+                    blocks = entry["message"]["content"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                for b in blocks:
+                    if not isinstance(b, dict) or b.get("type") != "tool_use":
+                        continue
+                    if b.get("name") == "Skill":
+                        ours = ours or str(b["input"].get("skill")).split(":")[-1] == SKILL
+                    if b.get("name") == "Bash":
+                        made += [(when, m) for m in moves_in(b["input"].get("command", ""))]
+            OLD_LOGS[log] = (changed, made if ours else [])
+        for when, move in OLD_LOGS[log][1]:
+            if when >= since:
+                seen.setdefault(move, []).append(when)
+    return {m: sorted(w) for m, w in seen.items() if len(w) >= times}
+
+
+def reasons(w, a):
+    out = []
+    if w["ended"]:
+        return out
+    if w["calls"] > a.calls:
+        out.append(f"over {a.calls} calls")
+    if w["compactions"] >= a.compactions:
+        out.append(f"{w['compactions']} compactions")
+    if w["quiet"] > a.quiet:
+        out.append(f"quiet for {w['quiet']:.0f} min: finished or stuck")
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--session", required=True, help="the orchestrator's session id")
+    p.add_argument("--calls", type=int, default=150)
+    p.add_argument("--compactions", type=int, default=1)
+    p.add_argument("--context", type=int, default=350, help="the orchestrator's own limit, in thousand tokens")
+    p.add_argument("--quiet", type=float, default=30, help="minutes")
+    p.add_argument("--ignore", nargs="*", default=[], help="ids dealt with (an ended subagent needs none), or own for your context limit")
+    p.add_argument("--usage", type=float, default=99, help="percent of a usage window at which to pause")
+    p.add_argument("--repo", help="owner/name: also wake on a red run on its main, scheduled ones included; ignore a run by its id")
+    p.add_argument("--answered", type=lambda t: datetime.fromisoformat(t).astimezone(), help="local time, 2026-12-23T20:30, at which you answered the last repeated move: count from there; default the last 6 hours")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--deadline", type=float, default=120, help="minutes to wait at most")
+    a = p.parse_args()
+
+    own = next(PROJECTS.glob(f"*/{a.session}.jsonl"), None)
+    if not own:
+        sys.exit(f"no session {a.session} under {PROJECTS}")
+    end = time.monotonic() + a.deadline * 60
+    red, failed_polls = [], 0
+    while True:
+        logs = sorted(PROJECTS.glob(f"*/{a.session}/subagents/agent-*.jsonl"))
+        workers = [w for w in map(read, logs) if not any(w["id"].startswith(i) for i in a.ignore)]
+        me = read(own)
+        full = me["context"] > a.context * 1000 and "own" not in a.ignore
+        windows, age = usage()
+        spent = any(used >= a.usage for used, _ in (windows or {}).values())
+        if a.repo:
+            polled = red_runs(a.repo, a.ignore)
+            failed_polls = failed_polls + 1 if polled is None else 0
+            red = polled if polled is not None else red
+        since = a.answered or datetime.now(timezone.utc) - timedelta(hours=6)
+        again = repeated_moves(since)
+        flagged = full or bool(again) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
+        if not a.wait or flagged or time.monotonic() > end:
+            break
+        time.sleep(60)
+    print(f"you       {me['context'] // 1000:4}k context  {me['compactions']} compacted  "
+          f"{'! update now.md and hand over' if me['context'] > a.context * 1000 else 'ok'}")
+    shown = ", ".join(f"{n.replace('_', ' ')} {used:.0f} %" for n, (used, _) in (windows or {}).items()) or "unknown"
+    print(f"usage     {shown}, read {age:.0f} min ago  {'! pause' if spent else 'ok'}")
+    for name, (_, reset) in (windows or {}).items():
+        if reset:
+            wake = datetime.fromtimestamp(reset + 120)
+            print(f"          {name.replace('_', ' ')} resets {datetime.fromtimestamp(reset):%a %H:%M}, "
+                  f"wake-up: {wake.minute} {wake.hour} {wake.day} {wake.month} *")
+    for move, when in again.items():
+        print(f"moves     ! {len(when)} times: {move} ({', '.join(f'{w.astimezone():%H:%M}' for w in when)}). What is the goal, what "
+              f"was tried, what do the tries share? Answer in the cycle's log, then --answered")
+    if a.repo:
+        if failed_polls:
+            print(f"main      ! gh run list failed {failed_polls} times in a row")
+        for r in red:
+            print(f"main      ! red: {r['workflowName']} ({r['event']}), run {r['databaseId']} on {r['headSha'][:8]}, "
+                  f"ended {r['updatedAt']}")
+        if not red and not failed_polls:
+            print("main      no red run")
+    if not workers:
+        print("no subagents to show")
+    for w in workers:
+        print(f"{w['id'][:8]}  {w['calls']:4} calls  {w['context'] // 1000:4}k context  {w['compactions']} compacted  "
+              f"quiet {w['quiet']:.0f} min  {'ended' if w['ended'] else '! ' + '; '.join(reasons(w, a)) if reasons(w, a) else 'ok'}\n"
+              f"          {w['said']}")
+    if a.wait and not flagged:
+        print(f"time is up after {a.deadline:.0f} min, nothing passed a limit")
+
+
+if __name__ == "__main__":
+    main()

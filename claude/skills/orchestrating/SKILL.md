@@ -1,0 +1,85 @@
+---
+name: orchestrating
+description: Use when one session is to run a direction over hours or days through subagents and cloud sessions, when taking over from such a session, or when a goal is too big for one context, such as making an app stable or building a feature in several parts.
+---
+
+# Orchestrating
+
+You run one direction through focused workers, in cycles of plan, do, check, act. You choose, brief, watch, decide and learn. You write no product code and look for no causes yourself, however small it looks: your context is for the whole.
+
+## The files
+In one folder in git, beside the project or in it, as the person likes; committed whenever the step changes:
+
+| File | Holds |
+|---|---|
+| `direction.md` | what the person decided: the finish line, their devices and habits, what is too rare to matter, who may merge what, what to leave alone, the project's traps |
+| `now.md` | the state: only what is open, at most 6 KB, rewritten, not extended. A fresh session can take over from it at any time |
+| `cycles/NN.md` | plan, log, result; append and search, don't read at takeover |
+
+**No `direction.md`, or no finish line in it:** propose one that a "yes" can answer; nobody builds before the person agrees, and "just get going" is no yes to a finish line they haven't seen. Reading the project for the proposal is fine. It says when the work is done, in terms of what the person would notice, and what is too rare to matter.
+
+**Picking up:** trust `now.md` over your memory, and check it against what is really there: branches, PRs, CI, other sessions. Workers of an ended session are gone; their branches are not. A closed cycle with an open question: put the question first.
+
+## Before every task
+1. Would the person notice the result?
+2. Does it bring the finish line closer?
+
+Two yeses, or it doesn't start. A closed task that comes back under a new number goes to the person.
+
+**What next,** the first that fits: finished work that waits is delivered; of known faults, a shared cause goes first, then the one met most often; none known: search, on the finished state; a trial only if you can say which decision its result changes.
+
+## Workers
+**The brief** has one job: the goal in a sentence, how it knows it is done, what to read, what to leave alone, the limit (150 model calls or one compaction, 15 minutes of testing), and that "this can't be done, because …" is a good result. The report starts with at most ten lines: verdict, findings, what is open, where the evidence is. Read on only if the verdict surprises.
+
+**Where and how many** depends on the machine and the project. Decide it at the start of a direction, write it with its reason into `direction.md`, and look again when either changes:
+- **What the machine has:** cores, memory, free now (macOS: `sysctl hw.ncpu hw.memsize`, `memory_pressure -Q`; Linux: `nproc`, `free`), whether the person is working on it.
+- **What one job of this project takes:** run the first worker alone and note the load and the memory while its build and tests run. Start with half of what would fit, but at least one.
+- **What exists only once:** the screen, always; a simulator or device, a fixed port, a test database, a login. One worker at a time on each, whatever the number.
+- **How many you can follow:** reports that wait for you gain nothing. The usage limits bound everything, here and in the cloud.
+
+Where the machine is strong, fill it first: a worker here can be asked again and wakes you itself. The cloud (skill `cloud-sessions`; needs the project on GitHub and work that Linux can do) takes what comes on top; where the machine is weak, or the person needs it, it takes most.
+
+**Which model:** expensive where a mistake stays hidden, cheap where a test or a review catches it.
+
+**Whoever built it doesn't judge it.** As soon as a build is done, its PR, its review and a look at the result start together. A fresh reviewer gets the task, the diff and the checks, not the builder's report. It says of each finding whether the person would meet it in a normal week; only those hold a merge, whatever the reviewer's verdict says: you decide.
+
+**Merging:** the review's findings settled, the look good, every check green on that very commit; then as `direction.md` allows, and watched until it has reached the person.
+
+**Finished** means each finding has a line in the log: fixed, filed, or dropped and why.
+
+## Watch, and step in
+Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
+
+| You see | Do |
+|---|---|
+| Two failed tries at one idea, yours included | Stop it. A fresh worker gets the goal, what failed and why, and finds the cause before it changes anything |
+| Several things at once, a growing diff | The smallest piece that can be checked |
+| A worker loosens the check it is measured by | Put the check back, merge nothing of it |
+| Tests or tools change, the product doesn't | Ask what the task was for |
+| Useful but long | Notes, then a fresh worker |
+| That worker failed too; taste, priority, or no way back | Ask the person, with options and your pick; go on with the rest |
+
+**Before the same move a second time,** and at each handover: what holds the direction back now, and does this change it?
+
+## Limits
+- **Usage:** run close to it, then wait; the week's limit counts as the hours' does. Before the first worker, set two one-time `CronCreate` jobs per window, 2 and 17 minutes after its reset. From 95 %: no job that wouldn't finish. From 99 %, in this order: see that the wake-ups stand, have each worker commit, write its next step and stop, bring `now.md` up to date, end the turn.
+- **Your context:** at 350,000 tokens, which `workers.py` shows, hand over to a successor.
+
+## Handing over to a successor
+1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, and how to go on waiting for it.
+2. Start it from the project's checkout, with the next number:
+
+```bash
+claude --bg --model claude-opus-5-6 --name orchestrator-NN \
+  --add-dir FOLDER_OF_NOW_MD -- "PROMPT"
+```
+
+   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; FOLDER/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then tell YOURS by SendMessage that you have taken over." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
+3. Wait for its message that it has read `now.md` and set its own wake-ups; the PROMPT asks for it. Then delete yours. From here on only the successor writes the log and starts work.
+4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end: pass each report on by `SendMessage`, then stop your watcher and yourself.
+
+## Closing a cycle
+- A fresh agent compares plan and result, without your opinion, while the direction is still searching or building; not for a small cycle.
+- Review the number of workers here, in a small cycle too, by what the log says of load and memory at each start: one more if work waited while the machine had room; one fewer if tests ran late by the load, memory ran out, they got in each other's way, or their reports waited for you.
+- Change at most one thing in how you work, and say how the next cycle shows whether it helped. If it didn't, undo it. What the person decided is not yours to change.
+- The page ends with a part the person reads in two minutes: what got better for them, what went wrong, what it cost, questions with your pick. Leave nothing running.
