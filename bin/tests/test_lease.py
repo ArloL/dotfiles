@@ -315,6 +315,13 @@ class Order(Case):
                 self.assertEqual(self.take("b", "xcode", "--wait", "30s")[0], 0)
         self.assertEqual(self.state()["queue"], [])
 
+    def test_wait_without_a_time_is_15_minutes(self):
+        self.take("a", "xcode")
+        with mock.patch.object(lease.time, "sleep", lambda _: self.run_as("a", "release")):
+            code, out = self.take("b", "xcode", "--wait")
+        self.assertEqual(code, 0)
+        self.assertIn("waiting up to 15m\n", out)
+
 
 class Owner(Case):
     def test_comes_first(self):

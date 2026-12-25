@@ -575,7 +575,8 @@ def main():
     macos = ["--macos"], {"action": "store_true", "help": "can't go to the cloud, so goes before who could"}
     command(take, "take all of these or none", names, length, why, worker, macos,
             (["--need"], {"action": "append", "default": [], "metavar": "memory=4G"}),
-            (["--wait"], {"type": span, "default": 0, "metavar": "15m", "help": "queue up to this long; run it in the background"}))
+            (["--wait"], {"type": span, "nargs": "?", "const": span("15m"), "default": 0, "metavar": "TIME",
+                          "help": "queue up to this long, 15m if no TIME is given; run it in the background"}))
     command(extend, "add time to my leases, from now if they are overdue", names, length, worker)
     command(release, "give up my leases", names, worker)
     command(status, "who has what, who waits, who asks", (["--json"], {"action": "store_true"}))
