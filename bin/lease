@@ -282,8 +282,8 @@ def outside(needs, leases, state, config):
                         f"at least {show(limit - idle)} without the owner's input"))
     if "memory" in needs:
         free, reserve = free_memory(), gigabytes(config["memory_reserve"])
-        # a fresh lease's work has not grown to its size yet
-        young = sum(x["amount"] for x in leases if x["resource"] == "memory" and now() - seconds(x["since"]) < 300)
+        # a fresh lease's work is still growing; after 30s, measured, what it uses is missing from the free memory
+        young = sum(x["amount"] for x in leases if x["resource"] == "memory" and now() - seconds(x["since"]) < 30)
         wanted = needs["memory"] + reserve + young
         if free is not None and free < wanted:
             out.append((f"memory: {free:.1f}G really free, less {reserve:g}G reserve" + (f" and {young:g}G just promised" if young else "")
