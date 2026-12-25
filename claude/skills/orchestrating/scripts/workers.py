@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, and red runs on a repo's main. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a run on main goes red, the orchestrator makes the same move a third time, or time is up."""
+"""The orchestrator and its subagents, from their logs on disk, and red runs on a repo's main. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up."""
 import argparse
+import functools
 import json
 import os
 import re
@@ -98,18 +99,46 @@ def red_runs(repo, ignore, settle=10):
             and (now - datetime.fromisoformat(r["updatedAt"].replace("Z", "+00:00"))).total_seconds() > settle * 60]
 
 
-def moves_in(command):
-    """What a shell command asks of GitHub or a new worker, so that the same move reads the same: every rerun is one move, whatever its run."""
+def short(repo):
+    """owner/name, from that, a host/owner/name or a remote's URL."""
+    return "/".join(re.split("[/:]", repo.strip("'\"/").removesuffix(".git"))[-2:]).lower()
+
+
+@functools.cache
+def repo_of(cwd):
+    """The repository checked out there, by its origin, so that it reads as --repo does; else the folder."""
+    try:
+        url = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        url = ""
+    return short(url) if url else cwd
+
+
+def moves_in(command, cwd=None):
+    """What a shell command asks of GitHub or a new worker, so that the same move reads the same: every rerun in a repository is one move, whatever its run."""
     command = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?\n\2\b", "", command, flags=re.S)  # a heredoc is text, not commands
-    command = re.sub(r"\s(?:--repo|-R)[ =]\S+|\s\d?>&?\s*\S+", "", command)
+    command = re.sub(r"\s\d?>&?\s*\S+", "", command)
+    flag = r"\s(?:--repo[ =]|-R[ =]?)(\S+)"
+
+    def inside(repo):
+        repo = short(repo[1]) if repo else cwd and repo_of(cwd)
+        return f" in {repo}" if repo else ""
+
     out = set()
-    for noun, verb, rest in re.findall(r"\bgh (\w+) ([a-z-]+)([^;|&\n]*)", command):
+    for call in re.findall(r"\bgh( [^;|&\n]*)", command):
+        found = re.match(r" (\w+) ([a-z-]+)(.*)", re.sub(flag, "", call))
+        if not found:
+            continue
+        noun, verb, rest = found.groups()
         if verb == "rerun":
-            out.add(f"gh {noun} rerun")
+            out.add(f"gh {noun} rerun{inside(re.search(flag, call))}")
         elif verb not in READS and noun != "api" and re.search(r"\d{2}|--ref", rest):
-            out.add(f"gh {noun} {verb} {' '.join(rest.split())}")
-    for brief in re.findall(r"cloud\.py run\b[^;\n]*?--brief \S*?([\w-]+)\.md", command):
-        out.add("job " + re.sub(r"-\d$", "", brief))
+            out.add(f"gh {noun} {verb} {' '.join(rest.split())}{inside(re.search(flag, call))}")
+    for job in re.finditer(r"cloud\.py run\b[^;\n]*?--brief \S*?([\w-]+)\.md[^;|&\n]*", command):
+        given = re.search(flag, job[0])  # here a checkout's path, not owner/name
+        there = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(given[1].strip("'\"")))) if given else cwd
+        out.add("job " + re.sub(r"-\d$", "", job[1]) + (f" in {repo_of(there)}" if there else ""))
     return out
 
 
@@ -151,7 +180,7 @@ def repeated_moves(since, times=3):
                     if b.get("name") == "Skill":
                         ours = ours or str(b["input"].get("skill")).split(":")[-1] == SKILL
                     if b.get("name") == "Bash":
-                        made += [(when, m) for m in moves_in(b["input"].get("command", ""))]
+                        made += [(when, m) for m in moves_in(b["input"].get("command", ""), entry.get("cwd"))]
             OLD_LOGS[log] = (changed, made if ours else [])
         for when, move in OLD_LOGS[log][1]:
             if when >= since:

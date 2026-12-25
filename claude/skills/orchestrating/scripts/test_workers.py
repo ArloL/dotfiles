@@ -122,11 +122,48 @@ class Moves(Case):
         self.assertIn("what do the tries share? Answer in the cycle's log, then --answered", out)
 
 
+class Repositories(Case):
+    def checkout(self, name, url):
+        path = self.home / name
+        subprocess.run(["git", "init", "--quiet", str(path)], check=True)
+        subprocess.run(["git", "-C", str(path), "remote", "add", "origin", url], check=True)
+        return str(path)
+
+    def moves(self, *calls):
+        """Each call is (command, cwd)."""
+        self.log("s.jsonl", [entry("user", "Use the skill orchestrating.")]
+                 + [{**use("Bash", command=c), "timestamp": NOW.isoformat(), "cwd": d} for c, d in calls])
+        return self.run_script("--session", "s")
+
+    def test_apart_by_flag(self):
+        for command in ("gh pr merge 12 --repo o/{}", "gh run rerun 123 -R o/{}", "gh -R o/{} pr merge 12"):
+            with self.subTest(command=command):
+                self.assertNotIn("times:", self.moves(*((command.format(n), "/x") for n in "abc")))
+
+    def test_apart_by_cwd(self):
+        dirs = [self.checkout(n, f"https://github.com/o/{n}.git") for n in "abc"]
+        self.assertNotIn("times:", self.moves(*(("gh pr merge 12", d) for d in dirs)))
+
+    def test_job_by_its_checkout(self):
+        a, b, c = (self.checkout(n, f"https://github.com/o/{n}.git") for n in "abc")
+        run = "python3 cloud.py run --repo {} --brief fix.md"
+        self.assertNotIn("times:", self.moves(*((run.format(d), "/x") for d in (a, b, c))))
+        out = self.moves((run.format(a), "/x"), (run.format("."), a), (run.format("../a"), b))
+        self.assertIn("3 times: job fix in o/a", out)
+
+    def test_flag_and_checkout_count_together(self):
+        here = self.checkout("a", "git@github.com:O/a.git")
+        out = self.moves(("gh pr merge 12", here), ("gh pr merge 12 --repo o/a", "/x"),
+                         ("gh pr merge 12 -R https://github.com/o/a", here))
+        self.assertIn("3 times: gh pr merge 12 in o/a", out)
+
+
 class Help(Case):
     def test_help(self):
         out = " ".join(self.run_script("--help").split())
         self.assertIn("goes quiet without having ended", out)
         self.assertIn("an ended subagent needs none", out)
+        self.assertIn("the same move a third time in one repository", out)
 
 
 if __name__ == "__main__":
