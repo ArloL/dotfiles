@@ -1,0 +1,329 @@
+"""Made-up sessions, times and state folder; the processes are real `sleep`s."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+SCRIPT = Path(__file__).parent.parent / "lease"
+loader = importlib.machinery.SourceFileLoader("lease", str(SCRIPT))
+lease = importlib.util.module_from_spec(importlib.util.spec_from_loader("lease", loader))
+loader.exec_module(lease)
+T0 = 1_800_000_000
+MINUTE = 60
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.time, self.idle, self.free, self.env = T0, 9999, 12, {}
+        for name, value in {"FOLDER": self.home / "state", "STATE": self.home / "state/state.json", "CONFIG": self.home / "none.json",
+                            "now": lambda: self.time, "owner_idle": lambda: self.idle, "free_memory": lambda: self.free}.items():
+            patch = mock.patch.object(lease, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for s in "abc":
+            self.session(s)
+
+    def process(self):
+        p = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def session(self, name, process=None, account=None):
+        process = process or self.process()
+        folder = self.home / (account or f"account-{name}")
+        (folder / "sessions").mkdir(parents=True, exist_ok=True)
+        (folder / "sessions" / f"{process.pid}.json").write_text(json.dumps(
+            {"pid": process.pid, "sessionId": f"id-{name}", "name": f"name-{name}", "procStart": lease.process_start(process.pid)}))
+        self.env[name] = {**os.environ, "CLAUDE_CODE_SESSION_ID": f"id-{name}", "CLAUDE_PID": str(process.pid), "CLAUDE_CONFIG_DIR": str(folder),
+                          "LEASE_STATE": str(self.home / "state"), "LEASE_CONFIG": str(self.home / "config.json")}
+        self.env[name + "-process"] = process
+        self.active(name, T0)
+
+    def active(self, name, when, subagent=False):
+        log = Path(self.env[name]["CLAUDE_CONFIG_DIR"], "projects/p", f"id-{name}" + ("/subagents/agent-1" if subagent else "") + ".jsonl")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.touch()
+        os.utime(log, (when, when))
+
+    def end(self, name):
+        self.env[name + "-process"].kill()
+        self.env[name + "-process"].wait()
+
+    def run_as(self, name, *args):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env[name], clear=True), mock.patch.object(sys, "argv", ["lease", *args]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = lease.main()
+        return code, out.getvalue()
+
+    def take(self, name, *args, length="20m"):
+        return self.run_as(name, "take", *args, "--for", length, "--why", f"why-{name}")
+
+    def state(self):
+        return json.loads(lease.STATE.read_text())
+
+    def queue(self, name, needs, macos=False, length=600):
+        """A waiter whose process lives."""
+        p = self.process()
+        with mock.patch.dict(os.environ, self.env[name], clear=True):
+            me = lease.find_me()
+        state = self.state()
+        state["queue"].append({**me, "waiter": p.pid, "waiter_start": lease.process_start(p.pid), "needs": needs, "for": length,
+                               "why": "waits", "macos": macos, "since": lease.stamp(self.time)})
+        lease.STATE.write_text(json.dumps(state))
+        return p
+
+
+class Taking(Case):
+    def test_busy_says_who(self):
+        self.assertEqual(self.take("a", "xcode")[0], 0)
+        self.time += 5 * MINUTE
+        code, out = self.take("b", "xcode")
+        self.assertEqual(code, 75)
+        for text in ("name-a", "id-a", "why-a", "about 15m left", "active 5m ago", "estimated wait: about 15m"):
+            self.assertIn(text, out)
+
+    def test_all_or_none(self):
+        self.take("a", "xcode")
+        self.assertEqual(self.take("b", "screen", "xcode")[0], 75)
+        self.assertEqual([x["session"] for x in self.state()["leases"]], ["id-a"])
+
+    def test_workers_of_one_session_exclude_each_other(self):
+        self.take("a", "xcode", "--worker", "one")
+        self.assertEqual(self.take("a", "xcode", "--worker", "two")[0], 75)
+        self.run_as("a", "release")
+        self.assertEqual(len(self.state()["leases"]), 1)
+        self.run_as("a", "release", "--worker", "one")
+        self.assertEqual(self.state()["leases"], [])
+
+    def test_taking_again_renews(self):
+        self.take("a", "xcode")
+        self.queue("b", {"xcode": 1})
+        self.time += 10 * MINUTE
+        self.assertEqual(self.take("a", "xcode")[0], 0)
+        (held,) = self.state()["leases"]
+        self.assertEqual(lease.seconds(held["until"]), self.time + 20 * MINUTE)
+
+    def test_memory(self):
+        self.assertEqual(self.take("a", "--need", "memory=6G")[0], 0)
+        self.time += 10 * MINUTE
+        self.assertEqual(self.take("b", "--need", "memory=5G")[0], 75)
+        self.assertEqual(self.take("b", "--need", "memory=4G")[0], 0)
+        with self.assertRaises(lease.Error):
+            self.take("c", "--need", "memory=11G")
+
+    def test_memory_really_free(self):
+        self.free = 4.5
+        self.assertIn("4.5G really free", self.take("a", "--need", "memory=4G")[1])
+        self.assertEqual(self.take("a", "--need", "memory=3G")[0], 0)
+        self.assertIn("3G just promised", self.take("b", "--need", "memory=1G")[1])
+        self.time += 6 * MINUTE
+        self.assertEqual(self.take("b", "--need", "memory=1G")[0], 0)
+
+    def test_at_the_same_moment(self):
+        (self.home / "config.json").write_text('{"owner_minutes": 0}')
+        for _ in range(5):
+            running = [subprocess.Popen([SCRIPT, "take", "xcode", "screen", "--for", "1m", "--why", "x"], env=self.env[s],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for s in "abcabc"]
+            codes = [p.wait(60) for p in running]
+            (winner,) = {x["session"] for x in self.state()["leases"]}
+            self.assertEqual({c for s, c in zip("abcabc", codes) if f"id-{s}" == winner}, {0})
+            self.assertEqual({c for s, c in zip("abcabc", codes) if f"id-{s}" != winner}, {75})
+            self.run_as(winner[-1], "release")
+
+    def test_extend(self):
+        self.take("a", "xcode")
+        self.run_as("a", "extend", "--for", "10m")
+        self.assertEqual(lease.seconds(self.state()["leases"][0]["until"]), T0 + 30 * MINUTE)
+        self.time += 40 * MINUTE
+        self.run_as("a", "extend", "--for", "10m")
+        self.assertEqual(lease.seconds(self.state()["leases"][0]["until"]), T0 + 50 * MINUTE)
+        self.assertEqual(self.run_as("b", "extend", "--for", "10m")[0], 2)
+
+    def test_ask(self):
+        self.take("a", "xcode")
+        self.run_as("b", "ask", "xcode", "--why", "urgent")
+        self.assertIn("name-b (id-b) asks for xcode: urgent", self.run_as("a", "extend", "--for", "1m")[1])
+        self.run_as("a", "release")
+        self.assertEqual(self.state()["requests"], [])
+
+
+class Alive(Case):
+    def test_dead_holder(self):
+        self.take("a", "xcode")
+        self.end("a")
+        code, out = self.take("b", "xcode")
+        self.assertEqual(code, 0)
+        self.assertIn("freed, the session of name-a", out)
+
+    def test_reused_pid(self):
+        self.take("a", "xcode")
+        state = self.state()
+        state["leases"][0]["start"] = "Mon Jan 5 03:00:00 2026"
+        lease.STATE.write_text(json.dumps(state))
+        Path(self.env["a"]["CLAUDE_CONFIG_DIR"], "sessions", self.env["a"]["CLAUDE_PID"] + ".json").unlink()
+        self.assertEqual(self.take("b", "xcode")[0], 0)
+
+    def test_resumed_under_a_new_process(self):
+        self.take("a", "xcode")
+        self.end("a")
+        self.session("a")
+        self.assertEqual(self.take("b", "xcode")[0], 75)
+        self.assertEqual(str(self.state()["leases"][0]["pid"]), self.env["a"]["CLAUDE_PID"])
+
+    def test_new_id_in_the_same_process(self):
+        self.take("a", "xcode")
+        self.env["a"]["CLAUDE_CODE_SESSION_ID"] = "id-after-clear"
+        self.assertIn("released", self.run_as("a", "release")[1])
+
+    def test_quiet_within_its_estimate(self):
+        self.take("a", "xcode", length="2h")
+        self.time += 119 * MINUTE
+        self.assertEqual(self.take("b", "xcode")[0], 75)
+
+    def test_overdue_and_quiet(self):
+        self.take("a", "xcode")
+        self.time += 21 * MINUTE
+        code, out = self.take("b", "xcode")
+        self.assertEqual(code, 0)
+        self.assertIn("taken over, was held by name-a", out)
+        self.assertEqual([x["session"] for x in self.state()["leases"]], ["id-b"])
+
+    def test_overdue_and_active(self):
+        self.take("a", "xcode")
+        self.time += 60 * MINUTE
+        self.active("a", self.time - 9 * MINUTE, subagent=True)
+        code, out = self.take("b", "xcode")
+        self.assertEqual(code, 75)
+        self.assertIn("OVERDUE by 40m", out)
+        self.assertIn("estimated wait: unknown", out)
+
+    def test_overdue_without_a_log_stays(self):
+        self.take("a", "xcode")
+        next(self.home.glob("account-a/projects/p/*.jsonl")).unlink()
+        self.time += 60 * MINUTE
+        self.assertEqual(self.take("b", "xcode")[0], 75)
+
+
+class Order(Case):
+    def setUp(self):
+        super().setUp()
+        self.run_as("a", "away", "--until", lease.stamp(T0 + 3600))
+
+    def test_first_come(self):
+        waiter = self.queue("b", {"xcode": 1})
+        self.assertIn("promised", self.take("c", "xcode")[1])
+        self.assertEqual(self.take("c", "simulator")[0], 0)
+        waiter.kill()
+        waiter.wait()
+        self.assertEqual(self.take("c", "xcode")[0], 0)
+
+    def test_dead_session_drops_out(self):
+        self.queue("b", {"xcode": 1})
+        self.end("b")
+        self.assertEqual(self.take("c", "xcode")[0], 0)
+
+    def test_macos_goes_first(self):
+        self.queue("a", {"xcode": 1})
+        self.assertEqual(self.take("c", "xcode", "--macos")[0], 0)
+        self.run_as("c", "release")
+        self.queue("b", {"xcode": 1}, macos=True)
+        self.assertEqual(self.take("c", "xcode", "--macos")[0], 75)
+
+    def test_estimate_counts_the_queue(self):
+        self.take("a", "xcode")
+        self.queue("b", {"xcode": 1}, length=30 * MINUTE)
+        self.assertIn("estimated wait: about 50m", self.take("c", "xcode")[1])
+
+    def test_waiting_for_me_does_not_block_me(self):
+        self.take("a", "screen")
+        self.queue("b", {"screen": 1, "xcode": 1})
+        self.assertEqual(self.take("a", "xcode")[0], 0)
+
+    def test_wait_ends_once_free_or_at_its_end(self):
+        self.take("a", "xcode")
+        with mock.patch.dict(lease.DEFAULTS, poll_seconds=0.1):
+            code, out = self.take("b", "xcode", "--wait", "1s")
+            self.assertEqual((code, self.state()["queue"]), (75, []))
+            self.assertIn("after waiting 1s", out)
+            sleep = lease.time.sleep
+
+            def released(_):
+                sleep(0.01)
+                self.assertEqual(len(self.state()["queue"]), 1)
+                self.run_as("a", "release")
+
+            with mock.patch.object(lease.time, "sleep", released):
+                self.assertEqual(self.take("b", "xcode", "--wait", "30s")[0], 0)
+        self.assertEqual(self.state()["queue"], [])
+
+
+class Owner(Case):
+    def test_comes_first(self):
+        self.idle = 60
+        self.assertIn("the owner comes first", self.take("a", "screen")[1])
+        self.assertEqual(self.take("a", "xcode")[0], 0)
+        self.idle = 301
+        self.assertEqual(self.take("a", "screen")[0], 0)
+        self.idle = 1  # its test driver
+        self.assertEqual(self.take("a", "screen")[0], 0)
+
+    def test_unknown_input(self):
+        self.idle = None
+        self.assertEqual(self.take("a", "screen")[0], 75)
+
+    def test_away_and_past_its_end(self):
+        self.idle = 1
+        self.run_as("a", "away", "--until", lease.stamp(T0 + 3600))
+        self.assertEqual(self.take("a", "screen")[0], 0)
+        self.run_as("a", "release")
+        self.time += 3601
+        self.assertEqual(self.take("a", "screen")[0], 75)
+        with self.assertRaises(lease.Error):
+            self.run_as("a", "away", "--until", lease.stamp(T0))
+
+    def test_back(self):
+        self.idle = 1
+        self.run_as("a", "away", "--until", lease.stamp(T0 + 3600))
+        self.run_as("a", "back")
+        self.assertEqual(self.take("a", "screen")[0], 75)
+
+
+class File(Case):
+    def test_broken(self):
+        lease.FOLDER.mkdir()
+        for text in ("", "{", "[]", '{"leases": []}', '{"away_until": null, "queue": [], "requests": [], "leases": [{"resource": "xcode"}]}'):
+            lease.STATE.write_text(text)
+            p = subprocess.run([SCRIPT, "take", "xcode", "--for", "1m", "--why", "x"], env=self.env["a"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2, text)
+            self.assertIn("is broken", p.stderr)
+            self.assertEqual(lease.STATE.read_text(), text)
+
+    def test_missing_is_said(self):
+        self.assertIn("starting with no leases", self.take("a", "xcode")[1])
+        self.assertNotIn("starting with no leases", self.run_as("a", "status")[1])
+
+    def test_status(self):
+        self.take("a", "xcode", "--need", "memory=2G")
+        self.queue("b", {"xcode": 1})
+        out = self.run_as("a", "status")[1]
+        for text in ("screen: free", "xcode: held by name-a", "(this session)", "memory: 2G of 10G leased, 12.0G really free", "queue: 1. name-b"):
+            self.assertIn(text, out)
+        self.assertEqual(json.loads(self.run_as("a", "status", "--json")[1])["leases"][0]["seconds_left"], 1200)
+
+
+if __name__ == "__main__":
+    unittest.main()
