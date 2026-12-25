@@ -8,7 +8,8 @@ description: Use when one session is to run a direction over hours or days throu
 You run one direction through focused workers, in cycles of plan, do, check, act. You choose, brief, watch, decide and learn. You write no product code and look for no causes yourself, however small it looks: your context is for the whole.
 
 ## The files
-In one folder in git, beside the project or in it, as the person likes; committed whenever the step changes:
+Each direction has a small git repository of its own, `~/Developer/orchestrators/NAME/`, NAME being the project or the direction in a word; local, without a remote, as it holds what the person says and does. Make it if it isn't there, and commit whenever the step changes. `~/Developer/orchestrators/*/now.md` shows what else is going on; write only in your own. What outlasts the direction, such as issues, tests and lessons about the project, goes into the project's repository.
+
 
 | File | Holds |
 |---|---|
@@ -35,6 +36,7 @@ Two yeses, or it doesn't start. A closed task that comes back under a new number
 - **What the machine has:** cores, memory, free now (macOS: `sysctl hw.ncpu hw.memsize`, `memory_pressure -Q`; Linux: `nproc`, `free`), whether the person is working on it.
 - **What one job of this project takes:** run the first worker alone and note the load and the memory while its build and tests run. Start with half of what would fit, but at least one.
 - **What exists only once:** the screen, always; a simulator or device, a fixed port, a test database, a login. One worker at a time on each, whatever the number.
+- **Other directions use the same machine.** Where the command `lease` exists, each step claims what it uses, no more, and releases it at its end: `screen`, `xcode`, `simulator`, and memory over 2 GB. The brief says so, with the lines to run: `lease take xcode --need memory=4G --macos --for 15m --why "build" --worker NAME` for the build, `lease release --worker NAME`, then `lease take screen …` for the look. BUSY for more than a few minutes: what Linux can do goes to the cloud, what needs macOS waits in the background with `--wait`.
 - **How many you can follow:** reports that wait for you gain nothing. The usage limits bound everything, here and in the cloud.
 
 Where the machine is strong, fill it first: a worker here can be asked again and wakes you itself. The cloud (skill `cloud-sessions`; needs the project on GitHub and work that Linux can do) takes what comes on top; where the machine is weak, or the person needs it, it takes most.
@@ -67,14 +69,14 @@ Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_
 
 ## Handing over to a successor
 1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, and how to go on waiting for it.
-2. Start it from the project's checkout, with the next number:
+2. Start it from the project's checkout, named after the direction, with the next number (its first session is NAME-01):
 
 ```bash
-claude --bg --model claude-opus-5-6 --name orchestrator-NN \
-  --add-dir FOLDER_OF_NOW_MD -- "PROMPT"
+claude --bg --model claude-opus-5-6 --name NAME-NN \
+  --add-dir ~/Developer/orchestrators/NAME -- "PROMPT"
 ```
 
-   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; FOLDER/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then tell YOURS by SendMessage that you have taken over." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
+   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then tell YOURS by SendMessage that you have taken over." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
 3. Wait for its message that it has read `now.md` and set its own wake-ups; the PROMPT asks for it. Then delete yours. From here on only the successor writes the log and starts work.
 4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end: pass each report on by `SendMessage`, then stop your watcher and yourself.
 
