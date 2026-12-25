@@ -222,7 +222,7 @@ def changing():
         state = read_state()
         before = json.dumps(state)
         for line in tidy(state):
-            print(line)
+            print(line, file=sys.stderr)
         yield state
         if json.dumps(state) != before or not STATE.exists():
             new = STATE.with_suffix(".new")
@@ -270,52 +270,73 @@ def estimate(leases, line, capacity):
     return start
 
 
-def decide(state, me, needs, macos, length, config):
-    """(why it can't be had now, whose overdue leases to take over)"""
-    mine = [x for x in state["leases"] if same_holder(x, me)]
-    owned = {x["resource"]: x["amount"] for x in mine}
-    needs = {n: amount - owned.get(n, 0) for n, amount in needs.items() if amount > owned.get(n, 0)}
-    if not needs:
-        return [], []
-    capacity, why = config["capacity"], []
-    stale = [x for x in state["leases"] if x not in mine and x["resource"] in needs and standing(x, config)[2]]
-    leases = [x for x in state["leases"] if x not in stale]
-    places = [i for i, w in enumerate(state["queue"]) if w["waiter"] == os.getpid()]
-    my_key = (not macos, places[0] if places else len(state["queue"]))
-    ahead = [w for i, w in enumerate(state["queue"]) if (not w["macos"], i) < my_key and not same_holder(w, me) and needs.keys() & w["needs"].keys()]
-    ahead.sort(key=lambda w: not w["macos"])
-    # who waits for something of mine would wait for me, and I for them
-    ahead = [w for w in ahead if fits(w["needs"], [{n: a} for n, a in owned.items()], capacity)]
-    held = [{x["resource"]: x["amount"]} for x in leases]
-    for n, amount in needs.items():
-        need = {n: amount}
-        if fits(need, held + [w["needs"] for w in ahead], capacity):
-            continue
-        for x in leases:
-            if x["resource"] == n and x not in mine:
-                why.append(f"{n}: {describe(x, config)}")
-        if fits(need, held, capacity):
-            why.append(f"{n}: promised to those ahead in the queue")
-    if why:
-        line = ahead + [{"needs": needs, "for": length}]
-        relevant = [x for x in leases if any(x["resource"] in w["needs"] for w in line)]
-        late = sorted({title(x) for x in relevant if x not in mine and seconds(x["until"]) < now()})
-        why += [f"queue: {i}. {describe_waiter(w)}" for i, w in enumerate(ahead, 1)]
-        wait = estimate(leases, line, capacity)
-        why.append("estimated wait: " + (f"unknown, {', '.join(late)} past the estimate" + (f"; at least {show(wait)}" if wait else "")
-                                         if late else f"about {show(wait)}"))
+def outside(needs, leases, state, config):
+    """(why, how long) for what no lease decides: the owner's input and the memory really free."""
+    out = []
     if "screen" in needs and not state["away_until"]:
         idle, limit = owner_idle(), config["owner_minutes"] * 60
         if limit and (idle is None or idle < limit):
-            why.append("screen: can't tell when the owner last used it; `lease away` if they are not there" if idle is None else
-                       f"screen: the owner comes first, last input {show(idle)} ago; free after {show(limit)} without any")
+            out.append(("screen: can't tell when the owner last used it; `lease away` if they are not there", "unknown, until the owner's input can be read")
+                       if idle is None else
+                       (f"screen: the owner comes first, last input {show(idle)} ago; free after {show(limit)} without any",
+                        f"at least {show(limit - idle)} without the owner's input"))
     if "memory" in needs:
         free, reserve = free_memory(), gigabytes(config["memory_reserve"])
         # a fresh lease's work has not grown to its size yet
-        young = sum(x["amount"] for x in leases if x["resource"] == "memory" and x not in mine and now() - seconds(x["since"]) < 300)
-        if free is not None and free < needs["memory"] + reserve + young:
-            why.append(f"memory: {free:.1f}G really free, less {reserve:g}G reserve" + (f" and {young:g}G just promised" if young else "")
-                       + f"; {needs['memory']:g}G wanted")
+        young = sum(x["amount"] for x in leases if x["resource"] == "memory" and now() - seconds(x["since"]) < 300)
+        wanted = needs["memory"] + reserve + young
+        if free is not None and free < wanted:
+            out.append((f"memory: {free:.1f}G really free, less {reserve:g}G reserve" + (f" and {young:g}G just promised" if young else "")
+                        + f"; {needs['memory']:g}G wanted", f"unknown, until {wanted:g}G are really free"))
+    return out
+
+
+def decide(state, me, needs, macos, length, config):
+    """(why it can't be had now, whose overdue leases to take over)"""
+    capacity, why, waits, stale = config["capacity"], [], [], []
+    mine = [x for x in state["leases"] if same_holder(x, me)]
+    late = [x for x in state["leases"] if x not in mine and standing(x, config)[2]]
+    amounts = lambda leases: [{x["resource"]: x["amount"]} for x in leases]
+    places = [i for i, w in enumerate(state["queue"]) if w["waiter"] == os.getpid()]
+    my_key = (not macos, places[0] if places else len(state["queue"]))
+    before = [w for i, w in enumerate(state["queue"]) if (not w["macos"], i) < my_key and not same_holder(w, me)]
+    before.sort(key=lambda w: not w["macos"])
+    ahead, firm = [], [x for x in state["leases"] if x not in late]
+    for w in before:
+        # who waits for something of mine would wait for me, and I for them
+        if not fits(w["needs"], amounts(mine), capacity):
+            continue
+        # who waits only for the owner or for real memory can't use the rest yet
+        if fits(w["needs"], amounts(firm) + [v["needs"] for v in ahead], capacity) and outside(w["needs"], firm, state, config):
+            continue
+        ahead.append(w)
+    promised = [w["needs"] for w in ahead]
+    for n, amount in needs.items():
+        candidates = sorted((x for x in late if x["resource"] == n), key=lambda x: seconds(x["until"]))
+        while candidates and not fits({n: amount}, amounts(x for x in state["leases"] if x not in stale) + promised, capacity):
+            stale.append(candidates.pop(0))
+    leases = [x for x in state["leases"] if x not in stale]
+    for n, amount in needs.items():
+        own = [x for x in mine if x["resource"] == n]
+        if not own and fits({n: amount}, amounts(leases) + promised, capacity):
+            continue
+        for x in leases:
+            if x in own or not own and x["resource"] == n:
+                why.append(f"{n}: {(describe_own if x in own else describe)(x, config)}")
+        if not own and fits({n: amount}, amounts(leases), capacity):
+            why.append(f"{n}: promised to those ahead in the queue")
+    if why:
+        ahead = [w for w in ahead if needs.keys() & w["needs"].keys()]
+        line = ahead + [{"needs": needs, "for": length}]
+        overdue = sorted({title(x) for x in leases if any(x["resource"] in w["needs"] for w in line) and seconds(x["until"]) < now()})
+        why += [f"queue: {i}. {describe_waiter(w)}" for i, w in enumerate(ahead, 1)]
+        wait = estimate(leases, line, capacity)
+        waits.append(f"unknown, {', '.join(overdue)} past the estimate" + (f"; at least {show(wait)}" if wait else "") if overdue else f"about {show(wait)}")
+    for reason, wait in outside(needs, leases, state, config):
+        why.append(reason)
+        waits.append(wait)
+    if why:
+        why.append("estimated wait: " + "; and ".join(waits))
     return why, stale
 
 
@@ -334,6 +355,12 @@ def describe(lease, config):
     return (f"held{size(lease, config)} by {title(lease)}: {lease['why']}; since {lease['since'][11:16]}, "
             + (f"about {show(left)} left" if left >= 0 else f"OVERDUE by {show(-left)}") + "; alive, "
             + ("no log found" if quiet is None else f"last active {show(quiet)} ago") + ("; the next may take it" if stale else ""))
+
+
+def describe_own(lease, config):
+    worker = f" as --worker {lease['worker']}" if lease["worker"] else ""
+    return (f"this session holds{size(lease, config) or ' it'} already{worker}: {lease['why']}; until {lease['until'][11:16]}. "
+            f"`lease extend{worker and ' --worker ' + lease['worker']} {lease['resource']} --for …` prolongs it; two workers each need their own --worker")
 
 
 def describe_waiter(w):
@@ -392,13 +419,11 @@ def take(a, config):
                 state["queue"] = others
                 for x in stale:
                     print(f"{x['resource']}: taken over, was {describe(x, config)}")
-                old = {x["resource"]: x for x in state["leases"] if same_holder(x, me)}
-                state["leases"] = [x for x in state["leases"] if x not in stale and not (same_holder(x, me) and x["resource"] in needs)]
+                state["leases"] = [x for x in state["leases"] if x not in stale]
                 state["requests"] = [r for r in state["requests"] if r["resource"] not in {x["resource"] for x in stale}
                                      and not (r["resource"] in needs and r["by"] and same_holder(r["by"], me))]
                 for name, amount in needs.items():
-                    grown = name not in old or amount > old[name]["amount"]
-                    lease = {"resource": name, "amount": amount, **me, "why": a.why, "since": stamp(now()) if grown else old[name]["since"],
+                    lease = {"resource": name, "amount": amount, **me, "why": a.why, "since": stamp(now()),
                              "until": stamp(now() + length)}
                     state["leases"].append(lease)
                     print(f"TAKEN {name}{size(lease, config)} until {lease['until'][11:16]}, for {title(me)}")
