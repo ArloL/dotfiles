@@ -138,6 +138,15 @@ class Moves(Case):
                             'named "old-45".', 60, origin={"kind": "human"}), *reruns(50)])
                 self.assertIn("3 times: gh run rerun", self.moves())
 
+    def test_wordings_of_a_handover(self):
+        self.log("old.jsonl", [named("a's 01"), entry("user", "hi", 90), *reruns(80, 70, 65)])
+        for text in ('Use the skill orchestrating. You start cycle 03 from the session named "a\'s 01"; now.md has the state.',
+                     'You take over cycle 02\nfrom the session named "a\'s 01".', 'Take over from the session\n  named "a\'s 01".',
+                     "You take over from the session named 'a's 01'.", "You take over from the session named “a's 01”."):
+            with self.subTest(text=text):
+                self.log("s.jsonl", [entry("user", text)])
+                self.assertIn("3 times: gh run rerun", self.moves())
+
     def test_reused_name_is_the_last_one_started_before(self):
         self.log("s.jsonl", [named("a-02"), takes_over("a-01", 60)])
         self.log("older.jsonl", [named("a-01"), entry("user", "hi", 200), *reruns(9, 8, 7)])
