@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, and red runs on a repo's main. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up."""
+"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is running out or asked for (each wakes one --wait, not the next), a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up."""
 import argparse
 import functools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -115,6 +116,35 @@ def repo_of(cwd):
     return short(url) if url else cwd
 
 
+def leases(session):
+    """A line per lease of this session and per request for one, each with a key if it is worth waking for, the same until something changes."""
+    program = shutil.which("lease") or str(Path.home() / ".dotfiles/bin/lease")
+    try:
+        out = subprocess.run([program, "status", "--json"], capture_output=True, text=True, timeout=5)
+        if out.returncode:
+            raise ValueError((out.stderr.strip().splitlines() or [f"exit {out.returncode}"])[-1])
+        state, lines, held = json.loads(out.stdout), [], set()
+        for x in state["leases"]:
+            if x["session"] != session:
+                continue
+            held.add(x["resource"])
+            left, name = x["seconds_left"], x["resource"] + (f" (worker {x['worker']})" if x["worker"] else "")
+            due = f"{left / 60:.0f} min left" if left >= 0 else f"overdue by {-left / 60:.0f} min"
+            key = f"end {name} {x['until']}" if left <= 180 else None
+            lines.append((f"{name}, {due}, for {x['why']}  {'! extend or release it' if key else 'ok'}", key))
+        asked = [(r["resource"], r["by"], r["why"], r["since"]) for r in state["requests"]]
+        asked += [(n, w, w["why"], w["since"]) for w in state["queue"] for n in w["needs"]]
+        for resource, by, why, since in asked:
+            if resource not in held or (by and by["session"] == session):
+                continue
+            who = (by["name"] or by["session"]) if by else "the owner"
+            lines.append((f"! {who} wants {resource}, for {why}: finish the step and release, move to the cloud, "
+                          "or answer with a new time", f"ask {resource} {by and by['session']} {since}"))
+        return lines
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+        return [(f"! lease status failed: {e}", None)]
+
+
 def moves_in(command, cwd=None):
     """What a shell command asks of GitHub or a new worker, so that the same move reads the same: every rerun in a repository is one move, whatever its run."""
     command = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?\n\2\b", "", command, flags=re.S)  # a heredoc is text, not commands
@@ -221,6 +251,8 @@ def main():
         sys.exit(f"no session {a.session} under {PROJECTS}")
     end = time.monotonic() + a.deadline * 60
     red, failed_polls = [], 0
+    woken_file = own.with_suffix(".woken")  # what a --wait has woken for
+    woken = set(woken_file.read_text().splitlines()) if woken_file.exists() else set()
     while True:
         logs = sorted(PROJECTS.glob(f"*/{a.session}/subagents/agent-*.jsonl"))
         workers = [w for w in map(read, logs) if not any(w["id"].startswith(i) for i in a.ignore)]
@@ -234,10 +266,14 @@ def main():
             red = polled if polled is not None else red
         since = a.answered or datetime.now(timezone.utc) - timedelta(hours=6)
         again = repeated_moves(since)
-        flagged = full or bool(again) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
+        claims = leases(a.session)
+        due = {key for _, key in claims if key} - woken
+        flagged = full or bool(again) or bool(due) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
         if not a.wait or flagged or time.monotonic() > end:
             break
         time.sleep(60)
+    if a.wait and due:
+        woken_file.write_text("".join(f"{k}\n" for k in sorted(woken | due)))
     print(f"you       {me['context'] // 1000:4}k context  {me['compactions']} compacted  "
           f"{'! update now.md and hand over' if me['context'] > a.context * 1000 else 'ok'}")
     shown = ", ".join(f"{n.replace('_', ' ')} {used:.0f} %" for n, (used, _) in (windows or {}).items()) or "unknown"
@@ -247,6 +283,8 @@ def main():
             wake = datetime.fromtimestamp(reset + 120)
             print(f"          {name.replace('_', ' ')} resets {datetime.fromtimestamp(reset):%a %H:%M}, "
                   f"wake-up: {wake.minute} {wake.hour} {wake.day} {wake.month} *")
+    for line, _ in claims:
+        print(f"lease     {line}")
     for move, when in again.items():
         print(f"moves     ! {len(when)} times: {move} ({', '.join(f'{w.astimezone():%H:%M}' for w in when)}). What is the goal, what "
               f"was tried, what do the tries share? Answer in the cycle's log, then --answered")
