@@ -109,13 +109,18 @@ class Taking(Case):
         self.run_as("a", "release", "--worker", "one")
         self.assertEqual(self.state()["leases"], [])
 
-    def test_taking_again_renews(self):
-        self.take("a", "xcode")
-        self.queue("b", {"xcode": 1})
-        self.time += 10 * MINUTE
-        self.assertEqual(self.take("a", "xcode")[0], 0)
-        (held,) = self.state()["leases"]
-        self.assertEqual(lease.seconds(held["until"]), self.time + 20 * MINUTE)
+    def test_held_already_by_this_session(self):
+        for worker in ([], ["--worker", "one"]):
+            self.take("a", "xcode", "--need", "memory=2G", *worker)
+            before = self.state()["leases"]
+            self.time += MINUTE
+            for wanted in (["xcode"], ["xcode", "simulator"], ["--need", "memory=1G"], ["--need", "memory=3G"]):
+                code, out = self.run_as("a", "take", *wanted, *worker, "--for", "5m", "--why", "second")
+                self.assertEqual((code, self.state()["leases"]), (75, before))
+                self.assertNotIn("TAKEN", out)
+                for text in ("this session holds", "already", "why-a", f"until {before[0]['until'][11:16]}", "lease extend", "own --worker"):
+                    self.assertIn(text, out)
+            self.run_as("a", "release", *worker)
 
     def test_memory(self):
         self.assertEqual(self.take("a", "--need", "memory=6G")[0], 0)
@@ -140,8 +145,7 @@ class Taking(Case):
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for s in "abcabc"]
             codes = [p.wait(60) for p in running]
             (winner,) = {x["session"] for x in self.state()["leases"]}
-            self.assertEqual({c for s, c in zip("abcabc", codes) if f"id-{s}" == winner}, {0})
-            self.assertEqual({c for s, c in zip("abcabc", codes) if f"id-{s}" != winner}, {75})
+            self.assertEqual(sorted(codes), [0] + [75] * 5)
             self.run_as(winner[-1], "release")
 
     def test_extend(self):
@@ -202,6 +206,17 @@ class Alive(Case):
         self.assertIn("taken over, was held by name-a", out)
         self.assertEqual([x["session"] for x in self.state()["leases"]], ["id-b"])
 
+    def test_overdue_memory_is_taken_over_only_where_needed(self):
+        self.take("a", "--need", "memory=2G")
+        self.time += MINUTE
+        self.take("b", "--need", "memory=3G")
+        self.time += 30 * MINUTE
+        self.assertNotIn("taken over", self.take("c", "--need", "memory=5G")[1])
+        self.assertEqual(len(self.state()["leases"]), 3)
+        self.run_as("c", "release")
+        self.assertIn("taken over", self.take("c", "--need", "memory=6G")[1])
+        self.assertEqual([x["session"] for x in self.state()["leases"]], ["id-b", "id-c"])
+
     def test_overdue_and_active(self):
         self.take("a", "xcode")
         self.time += 60 * MINUTE
@@ -253,6 +268,36 @@ class Order(Case):
         self.queue("b", {"screen": 1, "xcode": 1})
         self.assertEqual(self.take("a", "xcode")[0], 0)
 
+    def test_who_waits_for_the_owner_leaves_the_rest(self):
+        self.run_as("a", "back")
+        self.idle = 60
+        self.queue("b", {"screen": 1, "xcode": 1})
+        self.assertEqual(self.take("c", "xcode")[0], 0)
+        self.run_as("c", "release")
+        self.idle = 301
+        self.assertEqual(self.take("c", "xcode")[0], 75)
+
+    def test_who_waits_for_real_memory_leaves_the_rest(self):
+        self.free = 8.8
+        self.queue("b", {"xcode": 1, "memory": 10})
+        self.assertEqual(self.take("c", "xcode")[0], 0)
+        self.assertEqual(self.take("c", "--need", "memory=2G")[0], 0)
+
+    def test_who_waits_for_a_lease_too_keeps_the_place(self):
+        self.run_as("a", "back")
+        self.idle = 60
+        self.take("a", "simulator")
+        self.queue("b", {"screen": 1, "xcode": 1, "simulator": 1})
+        self.assertEqual(self.take("c", "xcode")[0], 75)
+
+    def test_estimate_says_what_it_waits_for(self):
+        self.run_as("a", "back")
+        self.idle, self.free = 60, 3
+        self.assertIn("estimated wait: at least 4m without the owner's input\n", self.take("a", "screen")[1])
+        self.assertIn("estimated wait: unknown, until 5G are really free\n", self.take("a", "--need", "memory=4G")[1])
+        self.take("a", "xcode")
+        self.assertIn("estimated wait: about 20m; and at least 4m without", self.take("b", "xcode", "screen")[1])
+
     def test_wait_ends_once_free_or_at_its_end(self):
         self.take("a", "xcode")
         with mock.patch.dict(lease.DEFAULTS, poll_seconds=0.1):
@@ -279,7 +324,7 @@ class Owner(Case):
         self.idle = 301
         self.assertEqual(self.take("a", "screen")[0], 0)
         self.idle = 1  # its test driver
-        self.assertEqual(self.take("a", "screen")[0], 0)
+        self.assertEqual(self.run_as("a", "extend", "--for", "1m")[0], 0)
 
     def test_unknown_input(self):
         self.idle = None
@@ -315,6 +360,13 @@ class File(Case):
     def test_missing_is_said(self):
         self.assertIn("starting with no leases", self.take("a", "xcode")[1])
         self.assertNotIn("starting with no leases", self.run_as("a", "status")[1])
+
+    def test_json_alone_on_stdout(self):
+        self.take("a", "xcode")
+        self.end("a")
+        p = subprocess.run([SCRIPT, "status", "--json"], env=self.env["b"], capture_output=True, text=True)
+        self.assertEqual(json.loads(p.stdout)["leases"], [])
+        self.assertIn("freed", p.stderr)
 
     def test_status(self):
         self.take("a", "xcode", "--need", "memory=2G")
