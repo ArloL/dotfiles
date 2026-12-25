@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for (each wakes one --wait, not the next), a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up."""
+"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each wakes one --wait, not the next), a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up."""
 import argparse
 import functools
 import json
@@ -115,7 +115,7 @@ def repo_of(cwd):
 
 
 def leases(session):
-    """A line per lease of this session and per request for one, each with a key if it is worth waking for, the same until something changes."""
+    """A line per lease of this session, per request for one and per waiter in its queue, each with a key if it is worth waking for, the same until something changes."""
     program = shutil.which("lease") or str(Path.home() / ".dotfiles/bin/lease")
     try:
         out = subprocess.run([program, "status", "--json"], capture_output=True, text=True, timeout=5)
@@ -132,14 +132,17 @@ def leases(session):
             lost = left <= 180 and left + (x.get("seconds_quiet") or 0) >= 480
             key = f"end {name} {x['until']}" if left < 0 or lost else None
             lines.append((f"{name}, {due}, for {x['why']}  {'! extend or release it' if key else 'ok'}", key))
-        asked = [(r["resource"], r["by"], r["why"], r["since"]) for r in state["requests"]]
-        asked += [(n, w, w["why"], w["since"]) for w in state["queue"] for n in w["needs"]]
-        for resource, by, why, since in asked:
+        asked = [(r["resource"], r["by"], r["why"], r["since"], True) for r in state["requests"]]
+        asked += [(n, w, w["why"], w["since"], False) for w in state["queue"] for n in w["needs"]]
+        for resource, by, why, since, wakes in asked:
             if resource not in held or (by and by["session"] == session):
                 continue
             who = (by["name"] or by["session"]) if by else "the owner"
-            lines.append((f"! {who} wants {resource}, for {why}: finish the step and release, move to the cloud, "
-                          "or answer with a new time", f"ask {resource} {by and by['session']} {since}"))
+            if wakes:
+                lines.append((f"! {who} wants {resource}, for {why}: finish the step and release, move to the cloud, "
+                              "or answer with a new time", f"ask {resource} {by and by['session']} {since}"))
+            else:
+                lines.append((f"{who} waits for {resource}, for {why}: release it when your step ends", None))
         return lines
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         return [(f"! lease status failed: {e}", None)]

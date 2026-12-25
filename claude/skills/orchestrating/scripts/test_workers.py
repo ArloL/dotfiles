@@ -279,9 +279,18 @@ class Leases(Case):
         self.state(lease(), requests=[{**ask, "since": "t2", "by": None}])
         self.assert_woke("! the owner wants screen")
 
-    def test_waiter_in_the_queue_asks(self):
-        self.state(lease(), queue=[{"needs": {"screen": 1}, "why": "a build", "name": None, "session": "o", "since": "t"}])
-        self.assert_woke("! o wants screen, for a build")
+    def test_waiter_in_the_queue_does_not_wake(self):
+        waiter = {"needs": {"screen": 1}, "why": "a build", "name": None, "session": "o"}
+        for since in ("t1", "t2"):
+            self.state(lease(), queue=[{**waiter, "since": since}])
+            out = self.wait()
+            self.assertIn("lease     o waits for screen, for a build: release it when your step ends\n", out)
+            self.assertIn("time is up", out)
+        ask = {"resource": "screen", "why": "a demo", "by": {"name": "other", "session": "o"}, "since": "t3"}
+        self.state(lease(), requests=[ask], queue=[{**waiter, "since": "t2"}])
+        self.assert_woke("! other wants screen, for a demo")
+        self.state(lease(left=-60), queue=[{**waiter, "since": "t2"}])
+        self.assert_woke("! extend or release it")
 
     def test_broken_lease_is_one_line(self):
         for body, said in ((None, "No such file"), ("raise SystemExit('lease: state is broken')", "state is broken"),
