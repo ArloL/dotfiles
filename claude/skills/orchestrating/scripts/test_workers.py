@@ -241,17 +241,29 @@ class Leases(Case):
         self.assertIn("simulator (worker w1)", out)
         self.assertNotIn("xcode", out)
 
-    def test_running_out_wakes_once(self):
-        self.state(lease(left=181))
-        self.assertIn("time is up", self.wait())
-        self.state(lease(left=180))
+    def test_short_lease_does_not_wake(self):
+        for left in (180, 60, 0):
+            with self.subTest(left=left):
+                self.state(lease(left=left, seconds_quiet=5))
+                out = self.wait()
+                self.assertIn(f"screen, {left // 60} min left, for the tests  ok", out)
+                self.assertIn("time is up", out)
+
+    def test_overdue_wakes_once(self):
+        self.state(lease(left=-1, seconds_quiet=5))
         self.assert_woke("! extend or release it")
-        self.state(lease(left=-120))
+        self.state(lease(left=-120, seconds_quiet=5))
         again = self.wait()
         self.assertIn("overdue by 2 min", again)
         self.assertIn("time is up", again)
-        self.state(lease(left=60, until="u2"))
+        self.state(lease(left=-60, until="u2"))
         self.assert_woke("! extend or release it")
+
+    def test_wakes_before_the_end_if_it_would_be_lost_there(self):
+        for left, quiet, wakes in ((180, 300, True), (180, 299, False), (181, 900, False), (60, None, False)):
+            with self.subTest(left=left, quiet=quiet):
+                self.state(lease(left=left, seconds_quiet=quiet, until=f"{left} {quiet}"))
+                self.assertEqual(wakes, "time is up" not in self.wait())
 
     def test_looking_is_not_waking(self):
         self.state(lease(left=-60))
@@ -288,7 +300,7 @@ class Help(Case):
         out = " ".join(self.run_script("--help").split())
         self.assertIn("goes quiet without having ended", out)
         self.assertIn("an ended subagent needs none", out)
-        self.assertIn("a lease of the session is running out or asked for", out)
+        self.assertIn("a lease of the session is overdue, about to be lost or asked for", out)
         self.assertIn("the same move a third time in one repository", out)
 
 
