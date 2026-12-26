@@ -619,6 +619,39 @@ class Start(Case):
         self.assertIn("attach 22222222", out)
         self.assertLess(time.time() - began, 4)
 
+    def slow_mac(self, said, after=None):
+        """Seconds waited, in made-up time; the session's file comes after so many."""
+        waited = [0]
+
+        def sleep(seconds):
+            waited[0] += seconds
+            if after is not None and waited[0] >= after:
+                job = self.config["private"] / "jobs/33333333/state.json"
+                job.parent.mkdir(parents=True, exist_ok=True)
+                job.write_text('{"name": "new-01"}')
+
+        self.claude.write_text(f"#!/bin/sh\necho '{said}'\n")
+        with mock.patch.object(account, "PATIENCE", 10), mock.patch.object(account, "sleep", sleep), \
+                mock.patch.object(account, "ticks", lambda: waited[0]):
+            code, out = self.start(self.mine)
+        return code, out, waited[0]
+
+    def test_a_slow_mac_gets_a_minute_once_there_is_an_id(self):
+        code, out, waited = self.slow_mac("backgrounded 33333333", after=50)
+        self.assertEqual((code, round(waited)), (0, 50), out)
+        self.assertIn("attach 33333333", out)
+
+    def test_an_id_without_a_session_may_still_be_running(self):
+        code, out, waited = self.slow_mac("backgrounded 33333333")
+        self.assertEqual((code, round(waited)), (3, 60), out)
+        self.assertIn("33333333 may be running, look before you start again", out)
+        self.assertNotIn("showed up", out)
+
+    def test_without_an_id_it_is_a_failed_start_after_ten_seconds(self):
+        code, out, waited = self.slow_mac("Not logged in", after=50)
+        self.assertEqual((code, round(waited)), (2, 10), out)
+        self.assertIn("Not logged in", out)
+
     def test_an_empty_prompt(self):
         self.assertEqual((self.start(self.mine, prompt=" ")[0], self.called()), (2, None))
 
