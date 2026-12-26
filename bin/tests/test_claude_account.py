@@ -206,6 +206,18 @@ class Pick(Case):
         self.assertEqual((code, answer["account"]), (2, None))
         self.assertIn("either owner github.com/nobody", answer["why"])
 
+    def test_unnamed_is_open_where_the_list_says_so(self):
+        self.trust("work", self.stranger)
+        self.reading("private", 95, 10)
+        self.reading("work", 10, 10)
+        self.list.write_text(LIST + "either unnamed\n")
+        code, answer = self.pick(self.stranger)
+        self.assertEqual((code, answer["account"]), (0, "work"))
+        self.assertTrue(answer["accounts"]["private"]["allowed"])
+        self.assertEqual(self.run_it("start", self.stranger, "--name", "x-01", "--", "go on")[0], 0)
+        self.assertEqual(self.pick(self.repository("closed/other", "https://github.com/nobody/x"))[0], 2)
+        self.assertFalse(self.pick(self.repository("elsewhere", "https://github.com/firm/x"))[1]["accounts"]["private"]["allowed"])
+
     def test_account_only_among_the_allowed_but_without_room_or_reading(self):
         self.reading("private", 95, 10)
         code, answer = self.pick(self.firm, "--account", "private")
@@ -423,6 +435,11 @@ class Status(Case):
         out = self.run_it("status", **self.INSIDE)[1]
         self.assertNotIn("firm", out)
         self.assertNotIn("moved", out)
+
+    def test_an_unnamed_folder_shows_where_the_list_opens_it(self):
+        self.session("work", "odd-direction", self.stranger)
+        self.list.write_text(LIST + "either unnamed\n")
+        self.assertIn("odd-direction", self.run_it("status", **self.INSIDE)[1])
 
     def test_a_folder_for_neither_account(self):
         closed = self.repository("closed/thing", "https://github.com/me/thing.git")
