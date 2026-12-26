@@ -1066,7 +1066,7 @@ def left_out_by_find(words, start, folder, home):
             at += 2
             if not bracket or words[at:at + 1] == [")"]:
                 return found, at + bracket
-            if words[at] not in either if at < len(words) else True:
+            if words[at:at + 1] not in (["-o"], ["-or"]):
                 break
             at += 1
         return [], at

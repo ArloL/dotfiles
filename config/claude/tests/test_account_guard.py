@@ -411,6 +411,11 @@ class LeftByWork(Case):
                        "cd ~/Code/diary && claude --resume ID x"):
                 self.refused(self.bash(go.replace("ID", sid), account=WORK), "session")
                 self.refused(self.bash("CLAUDE_CONFIG_DIR=~/.claude-work " + go.replace("ID", sid).replace("cd ~/Code/diary && ", "")))
+        shutil.rmtree(self.config / "jobs/22222222")  # only the log is left
+        self.refused(self.bash("claude --resume 22222222-bbbb -p x", account=WORK), "session")
+        shutil.rmtree(self.config / "jobs/44444444")
+        self.allowed(self.bash("claude --resume 44444444-dddd -p x", account=WORK))
+        self.write("jobs/44444444/state.json", json.dumps({"cwd": str(self.own), "name": "own-01"}))
         self.all_allowed(("claude logs 44444444", "claude logs own-01", "claude attach own", "claude --resume 44444444-dddd -p x",
                           "claude --resume own-01", "claude logs 11111111", "claude --continue -p x", "claude --resume",
                           "claude -r --fork-session"), account=WORK)
@@ -549,6 +554,7 @@ class Shell(Case):
             "ls ~/Code | xargs -I{} cat ~/Code/{}/now.md",
             "echo $(cat ~/Code/acme/app/now.md)",
             "echo `cat ~/Code/acme/app/now.md`",
+            "cat $(pwd)/../acme/app/now.md",
             'echo "a $(cat ~/Code/acme/app/now.md)"',
             "diff a <(cat ~/Code/acme/app/now.md)",
             "cat < ~/Code/acme/app/now.md",
