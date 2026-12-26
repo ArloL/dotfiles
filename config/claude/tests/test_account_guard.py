@@ -541,7 +541,7 @@ class Unnamed(Case):
 
     def test_a_worktree_whose_main_repository_is_gone(self):
         for gitdir, refusal in (self.home / "Code/acme/gone/.git/worktrees/w", "work only"), (self.home / "x/.git/worktrees/w", "not named"):
-            tree = self.home / "trees" / refusal
+            tree = self.home / "trees" / refusal.replace(" ", "")
             tree.mkdir(parents=True)
             (tree / ".git").write_text(f"gitdir: {gitdir}\n")
             self.refused(self.prompt(tree), refusal)
@@ -612,7 +612,8 @@ class MayRead(Case):
             "repos/Acme-Corp/x/branches/main", "repos/Acme-Corp/x/issues", "repos/Acme-Corp/x/pulls/1", "repos/Acme-Corp/x/pulls/1/files", "repos/Acme-Corp/x/releases",
             "repos/Acme-Corp/x/actions/runs", "repos/Acme-Corp/x/actions/jobs/1/logs", "repos/Acme-Corp/x/actions/artifacts", "repos/Acme-Corp/x/hooks/1/deliveries",
             "repos/Acme-Corp/x/secret-scanning/alerts", "repos/Acme-Corp/x/code-scanning/alerts", "repos/Acme-Corp/x/environments/../contents/a",
-            "repos/Acme-Corp/x/rulesets/%2e%2e/contents/a", "repos/Acme-Corp/x//contents/a", "repos/Acme-Corp/x/branches/contents", "repos/Acme-Corp/x/forks",
+            "repos/Acme-Corp/x/rulesets/%2e%2e/contents/a", "repos/Acme-Corp/x//contents/a", "orgs/Acme-Corp/settings/../../../repos/Acme-Corp/x/contents/a",
+            "orgs/Acme-Corp/settings/%2e%2e/%2e%2e/issues", "repos/Acme-Corp/x/environments/a/secrets/../../../contents/a", "repos/Acme-Corp/x/branches/contents", "repos/Acme-Corp/x/forks",
             "orgs/Acme-Corp/issues", "orgs/Acme-Corp/migrations", "orgs/Acme-Corp/events", "orgs/Acme-Corp/audit-log", "orgs/Acme-Corp/teams/core/discussions",
             "orgs/Acme-Corp/secret-scanning/alerts", "orgs/Acme-Corp/packages", "orgs/Acme-Corp/projects", "'search/code?q=org:Acme-Corp+x'",
             "-X POST orgs/Acme-Corp/teams", "-XDELETE repos/Acme-Corp/x", "-iXDELETE repos/Acme-Corp/x", "--method PATCH orgs/Acme-Corp", "-X $m orgs/Acme-Corp",
@@ -629,7 +630,8 @@ class MayRead(Case):
 
     def test_line(self):
         for line in ("may-read owner github.com/Acme-Corp", "may-read owner github.com from ~/Code/own", "may-read folder ~/x from ~/Code/own",
-                     "may-read owner github.com/Acme-Corp from own", "may-read owner github.com/a/b from ~/Code/own"):
+                     "may-read owner github.com/Acme-Corp from own", "may-read owner github.com/a/b from ~/Code/own",
+                     "may-read owner github.com/someone from ~/Code/own"):
             self.list.write_text(LIST + line)
             self.refused(self.prompt(self.own), "broken")
         self.list.write_text(LIST + "may-read owner github.com/Acme-Corp from ~/Code/acme\n")
