@@ -8,7 +8,7 @@ description: Use when one session is to run a direction over hours or days throu
 You run one direction through focused workers, in cycles of plan, do, check, act. You choose, brief, watch, decide and learn. You write no product code and look for no causes yourself, however small it looks: your context is for the whole.
 
 ## The files
-Each direction has a small git repository of its own, `~/Developer/orchestrators/NAME/`, NAME being the project or the direction in a word; local, without a remote, as it holds what the person says and does. Make it if it isn't there, and commit whenever the step changes. `~/Developer/orchestrators/*/now.md` shows what else is going on; write only in your own. What outlasts the direction, such as issues, tests and lessons about the project, goes into the project's repository.
+Each direction has a small git repository of its own, `~/Developer/orchestrators/NAME/`, NAME being the project or the direction in a word; local, without a remote, as it holds what the person says and does. Make it if it isn't there, and commit whenever the step changes. `~/Developer/orchestrators/*/now.md` shows what else is going on; write only in your own. A work-only project's direction lies below its work-only folder instead. What outlasts the direction, such as issues, tests and lessons about the project, goes into the project's repository.
 
 
 | File | Holds |
@@ -66,7 +66,7 @@ For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr 
 **Before the same move a second time,** and at each handover: what holds the direction back now, and does this change it?
 
 ## Limits
-- **Usage:** run close to it, then wait; the week's limit counts as the hours' does. Before the first worker, set two one-time `CronCreate` jobs per window, 2 and 17 minutes after its reset. From 95 %: no job that wouldn't finish. From 99 %, in this order: see that the wake-ups stand, have each worker commit, write its next step and stop, bring `now.md` up to date, end the turn.
+- **Usage:** run close to it, then wait; the week's limit counts as the hours' does. Before the first worker, set two one-time `CronCreate` jobs per window, 2 and 17 minutes after its reset. From 95 %: no job that wouldn't finish. Where the command `claude-account` exists, ask `claude-account pick CHECKOUT`: if it names the other account with `room`, finish the step, stop the workers as below and hand over to it; else go on here. From 99 %, in this order: see that the wake-ups stand, have each worker commit, write its next step and stop, bring `now.md` up to date, end the turn.
 - **Your context:** at 350,000 tokens, which `workers.py` shows, hand over to a successor.
 
 ## Handing over to a successor
@@ -78,9 +78,11 @@ claude --bg --model claude-opus-5-6 \
   --name NAME-NN -- "PROMPT"
 ```
 
-   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then tell YOURS by SendMessage that you have taken over." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
-3. Wait for its message that it has read `now.md` and set its own wake-ups; the PROMPT asks for it. Then delete yours. From here on only the successor writes the log and starts work.
-4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end: pass each report on by `SendMessage`, then stop your watcher and yourself.
+   Where `claude-account` exists, `claude-account start CHECKOUT --name NAME-NN --model claude-opus-5-6 -- "PROMPT"` instead: it picks the account and says which. Never resume a transcript on the other account.
+
+   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then commit \"NAME-NN has taken over\" there; if \"YOURS goes on\" was committed first, stop." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
+3. Wait in the background for that commit, as `SendMessage` and `ListAgents` don't reach the other account; only then delete your wake-ups. None after 5 minutes, or nothing started: commit "YOURS goes on", unless the successor's came first, tell the person, and go on or wait for the reset. From here on only the successor writes the log and starts work.
+4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end: pass each report on by `SendMessage`, to the other account by a commit in the direction's folder, then stop your watcher and yourself.
 
 ## Closing a cycle
 - A fresh agent compares plan and result, without your opinion, while the direction is still searching or building; not for a small cycle.
