@@ -33,23 +33,22 @@ Leave the app's code alone. Commit, push or open issues only when asked. Keep wo
 | Departs from a guide on purpose, as the app's docs say | no defect: goes under *Your decisions*, with what it costs and the evidence |
 | No guide, but it hurts a task | a finding, with guide "none" |
 
-**Ratings.** Rate each finding four times, as in the perfection game: 1, 1.1, 1.2, 1.4, 1.6, 2, 2.5, 3, 5 or 10, where 1 means that nothing is to be gained and 10 that it couldn't be more.
+**Ratings.** Rate each finding three times, as in the perfection game: 1, 1.1, 1.2, 1.4, 1.6, 2, 2.5, 3, 5 or 10, where 1 means that nothing is to be gained and 10 that it couldn't be more.
 
 | | 10 | 5 | 2.5 | 1.6 | 1.1 |
 |---|---|---|---|---|---|
 | **Likely:** how often its users meet it | daily | weekly | monthly | once, as at setup | hardly ever |
 | **Bad:** how much better that moment would be without it | loses work or data | can't finish, or is misled unnoticed | wrong turn or wait | hesitates | looks |
 | **Easy:** the fix, with its tests and what it could break | a line | one place | several places | a new part | a redesign |
-| **Sure:** how it is known | measured or reproduced | seen once | most newcomers | read in the code | one guess |
 
-Rate for the app's users as its docs describe them; where they don't, some use large text or a screen reader. Multiply the four with a script; the product is the rank, highest first. A fix that changes what the owner decided keeps its rank and is marked *yours to say*.
+Rate for the app's users as its docs describe them; where they don't, some use large text or a screen reader. *Likely* means running into the trouble, not seeing the screen. Split a finding with several troubles. Multiply the three with a script; the product is the rank, highest first, and on a tie the worse one goes first. How a finding is known stays beside it in words, and what newcomers only predicted is checked before anyone fixes it. A fix that changes what the owner decided keeps its rank and is marked *yours to say*.
 
 ## Report
 
 Short enough to read in one go; details only where they change what to do.
 
 1. Commit, platforms, verdict in two sentences, and the findings to fix first.
-2. **Fix list**, by rank. First a table: finding, the four ratings, product, *yours to say*. Then each has: where, with picture; what a person meets; guide, year, page or source file, and any guide that disagrees; how it is known (seen, measured, code, or *n of m newcomers*); fix; a few words on any rating that surprises.
+2. **Fix list**, by rank. First a table: finding, the three ratings, product, *yours to say*. Then each has: where, with picture; what a person meets; guide, year, page or source file, and any guide that disagrees; how it is known (seen, measured, code, or *n of m newcomers*); fix; a few words on any rating that surprises.
 3. **WCAG only**, if there is any.
 4. **Your decisions:** what the evidence says about each deliberate departure.
 5. **Works well; keep it.**
