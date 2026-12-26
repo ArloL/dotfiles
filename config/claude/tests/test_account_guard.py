@@ -412,21 +412,31 @@ class Failures(Case):
 
     def test_list_missing_or_broken(self):
         self.list.unlink()
+        (self.home / ".claude-work").mkdir()
         self.refused(self.prompt(self.own), "list", str(self.list))
         for text in ("", "either owner github.com/someone", LIST + "work only ~/x", LIST + "either folder x",
                      LIST + "maybe owner x/y"):
             self.list.write_text(text)
             self.refused(self.prompt(self.own), str(self.list))
 
+    def test_a_machine_with_neither_list_nor_work_account(self):
+        self.list.unlink()
+        self.allowed(self.prompt(self.stray))
+        self.allowed(self.prompt(self.app, "~/.claude-third"))
+        self.list.symlink_to("/nowhere")
+        self.refused(self.prompt(self.own), str(self.list))
+
     def test_exit_codes(self):
         self.assertEqual(self.script("--list", str(self.list)).returncode, 0)
-        gone = self.script("--list", "/nowhere/list")
+        self.list.write_text("broken")
+        gone = self.script("--list", str(self.list))
         self.assertEqual((gone.returncode, gone.stdout), (2, ""))
-        self.assertIn("/nowhere/list", gone.stderr)
+        self.assertIn(str(self.list), gone.stderr)
 
     def test_no_environment_variable_picks_another_list(self):
+        self.list.write_text("broken")
         for name in "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "ACCOUNT_GUARD_LIST":
-            self.assertEqual(self.script("--list", "/nowhere/list", **{name: str(self.home)}).returncode, 2)
+            self.assertEqual(self.script("--list", str(self.list), **{name: str(self.home)}).returncode, 2)
 
     def test_settings_block_on_failure_and_pick_no_list(self):
         settings = json.loads((SCRIPT.parents[2] / "claude/settings.json").read_text())
@@ -437,6 +447,33 @@ class Failures(Case):
             self.assertEqual(hook["onFailure"], "block")
             self.assertGreater(hook["timeout"], guard.PATIENCE)
             self.assertNotIn("--list", hook["command"])
+
+    def test_command_line_of_the_hook(self):
+        settings = json.loads((SCRIPT.parents[2] / "claude/settings.json").read_text())
+        command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertEqual(command.count("$(eval echo ~$(id -un))"), 1)
+        command = command.replace("$(eval echo ~$(id -un))", str(self.home))  # the real home, whatever HOME says
+        command = command.replace("/opt/homebrew/bin/", "/nowhere/").replace("/usr/bin/", "/nowhere/")
+        tools = self.scratch / "bin"
+        tools.mkdir()
+        script = self.home / ".config/claude/account_guard.py"
+        script.parent.mkdir(parents=True)
+
+        def run(home=self.home):
+            return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, input="{}",
+                                  env={"HOME": str(home), "PATH": str(tools)})
+
+        script.write_text("raise SystemExit(7)")
+        self.assertEqual(run().returncode, 0, "no Python and nothing to separate")
+        (tools / "python3").symlink_to(sys.executable)
+        self.assertEqual(run().returncode, 7, "python3 from PATH")
+        script.unlink()
+        self.assertEqual(run().returncode, 0, "the script isn't there yet")
+        (self.home / ".claude-work").mkdir()
+        for home in self.home, self.scratch:
+            gone = run(home)
+            self.assertEqual(gone.returncode, 2)
+            self.assertIn("account-guard", gone.stderr)
 
     def main(self, **patches):
         with mock.patch.multiple(guard, **patches), mock.patch("sys.stdin", io.StringIO("{}")), \

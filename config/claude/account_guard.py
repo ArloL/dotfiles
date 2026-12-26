@@ -1099,6 +1099,8 @@ class Shell:
 
 def judge(event, env, list_path, home, temps):
     """None if the event may go on, else why not."""
+    if not os.path.lexists(list_path) and not os.path.lexists(home + "/.claude-work"):
+        return None  # a machine with one account: nothing to separate
     try:
         session = Session(event, env, List(list_path, home), home, temps)
         if event.get("hook_event_name") in ("PreToolUse", "PreSkillShellCommand"):
