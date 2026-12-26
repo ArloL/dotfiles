@@ -256,6 +256,126 @@ class Alive(Case):
         self.assertEqual(self.take("b", "xcode")[0], 75)
 
 
+class Slow(Case):
+    """Every command to ask the system gives no answer in time; the clock jumps instead of waiting."""
+    def setUp(self):
+        super().setUp()
+        self.passed, self.under_lock, self.silent = 0, 0, {"ps"}
+        real_run, real_clock = subprocess.run, lease.time.monotonic
+
+        def run(command, **more):
+            if command[0] not in self.silent:
+                return real_run(command, **more)
+            self.passed += more["timeout"]
+            if lease.FOLDER.exists():
+                with open(lease.FOLDER / "lock", "a") as lock:
+                    try:
+                        lease.fcntl.flock(lock, lease.fcntl.LOCK_EX | lease.fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.under_lock += more["timeout"]
+            raise subprocess.TimeoutExpired(command, more["timeout"])
+
+        for module, name, value in ((lease.subprocess, "run", run), (lease.time, "monotonic", lambda: real_clock() + self.passed)):
+            patch = mock.patch.object(module, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def without_noted_start(self, name):
+        f = Path(self.env[name]["CLAUDE_CONFIG_DIR"], "sessions", self.env[name]["CLAUDE_PID"] + ".json")
+        f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text()).items() if k != "procStart"}))
+
+    def test_finding_the_session_among_the_parents(self):
+        del self.env["a"]["CLAUDE_PID"]
+        with self.assertRaisesRegex(lease.Error, "`ps` gave no answer"):
+            self.take("a", "xcode")
+        self.assertFalse(lease.STATE.exists())
+
+    def test_unread_start_is_not_stored(self):
+        self.assertEqual(self.take("a", "xcode")[0], 0)
+        self.assertEqual(self.state()["leases"][0]["start"], json.loads(next(self.home.glob("account-a/sessions/*")).read_text())["procStart"])
+        self.without_noted_start("b")
+        with self.assertRaisesRegex(lease.Error, "`ps` gave no answer"):
+            self.take("b", "simulator")
+        self.assertEqual(len(self.state()["leases"]), 1)
+        self.assertIn("xcode: held by name-a", self.run_as("b", "status")[1])
+
+    def test_resumed_holder_keeps_a_start_that_was_read(self):
+        self.silent = set()
+        self.take("a", "xcode")
+        self.end("a")
+        self.session("a")
+        self.silent = {"ps"}
+        self.assertEqual(self.take("b", "xcode")[0], 75)
+        self.assertNotIn("?", self.state()["leases"][0]["start"])
+        self.silent = set()
+        self.end("a")
+        self.session("a")
+        self.without_noted_start("a")
+        self.silent = {"ps"}
+        before = self.state()["leases"]
+        self.assertEqual(self.take("b", "xcode")[0], 75)
+        self.assertEqual(self.state()["leases"], before)
+
+    def test_holders_and_waiters_count_as_alive(self):
+        self.silent = set()
+        self.take("a", "xcode")
+        self.queue("b", {"xcode": 1})
+        self.silent = {"ps"}
+        self.assertEqual(self.take("c", "xcode")[0], 75)
+        self.assertEqual(([x["session"] for x in self.state()["leases"]], [x["session"] for x in self.state()["queue"]]), (["id-a"], ["id-b"]))
+
+    def test_lock_is_held_for_less_than_others_wait_for_it(self):
+        self.silent = set()
+        self.take("a", "xcode", "simulator", "--need", "memory=1G")
+        self.queue("b", {"xcode": 1})
+        self.queue("a", {"xcode": 1}, macos=True)
+        self.silent = {"ps"}
+        self.take("c", "xcode")
+        self.assertGreater(self.under_lock, 0)
+        self.assertLess(self.under_lock, 10)
+
+    def test_waiting_goes_on(self):
+        self.silent = set()
+        self.take("a", "xcode")
+        self.silent = {"ps"}
+        turns = []
+
+        def later(_):
+            turns.append(self.state()["queue"][0]["waiter_start"])
+            if len(turns) == 2:
+                self.silent = set()
+            if len(turns) == 4:
+                self.run_as("a", "release")
+
+        with mock.patch.object(lease.time, "sleep", later):
+            self.assertEqual(self.take("b", "xcode", "--wait", "1h")[0], 0)
+        self.assertEqual(turns, ["?", "?"] + [lease.process_start(os.getpid())] * 2)
+
+    def test_waiting_outlasts_a_lock_held_long(self):
+        self.silent = set()
+        self.take("a", "xcode")
+        turns = []
+
+        def later(_):
+            turns.append(1)
+            if len(turns) == 1:
+                self.run_as("a", "release")
+                self.lock = open(lease.FOLDER / "lock", "a")
+                lease.fcntl.flock(self.lock, lease.fcntl.LOCK_EX)
+            self.passed += 20
+            if len(turns) == 4:
+                self.lock.close()
+
+        with mock.patch.object(lease.time, "sleep", later):
+            self.assertEqual(self.take("b", "xcode", "--wait", "1h")[0], 0)
+
+    def test_unknown_memory_is_not_given_away(self):
+        self.free = None
+        code, out = self.take("a", "--need", "memory=4G")
+        self.assertEqual((code, self.state()["leases"]), (75, []))
+        self.assertIn("memory: can't tell how much is really free", out)
+
+
 class Order(Case):
     def setUp(self):
         super().setUp()

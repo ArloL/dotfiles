@@ -28,6 +28,7 @@ DEFAULTS = {
     "poll_seconds": 5,
 }
 now = time.time
+budget = None  # while the state is locked: the seconds left for each program, as other sessions give up on the lock after 30
 
 
 class Error(Exception):
@@ -35,7 +36,16 @@ class Error(Exception):
 
 
 def run(*command):
-    return subprocess.run(command, capture_output=True, text=True, timeout=10, env={"TZ": "UTC", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+    """Under load any of them can take longer than this allows: TimeoutExpired."""
+    begin, limit = time.monotonic(), 10 if budget is None else budget.get(command[0], 5)
+    if limit <= 0:
+        raise subprocess.TimeoutExpired(command, 0)
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=limit,
+                              env={"TZ": "UTC", "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+    finally:
+        if budget is not None:
+            budget[command[0]] = limit - (time.monotonic() - begin)
 
 
 def stamp(t):
@@ -99,6 +109,11 @@ def runs(pid, start):
     return found is not None and (found == start or "?" in (found, start))
 
 
+def noted_start(entry):
+    """The start of its process as Claude Code noted it, "?" if it didn't."""
+    return " ".join(entry.get("procStart", "").split()) or "?"
+
+
 def registered(config_dir):
     """What Claude Code notes about each running session of an account: one file per process."""
     out = {}
@@ -119,11 +134,18 @@ def find_me(worker=None):
     start = process_start(pid) if pid else None
     if not start:
         pid = os.getppid()
-        while pid > 1 and pid not in sessions:
-            pid = int(run("ps", "-o", "ppid=", "-p", str(pid)).stdout or 0)
+        try:
+            while pid > 1 and pid not in sessions:
+                pid = int(run("ps", "-o", "ppid=", "-p", str(pid)).stdout or 0)
+        except subprocess.TimeoutExpired:
+            raise Error("`ps` gave no answer, so can't find the process of this Claude Code session; nothing changed, try again")
         start = process_start(pid) if pid > 1 else None
     if not start:
         raise Error("can't find the process of this Claude Code session")
+    if start == "?":
+        start = noted_start(sessions.get(pid, {}))
+    if start == "?":
+        raise Error("`ps` gave no answer, so can't tell when this Claude Code session started; nothing changed, try again")
     return {"session": session, "name": sessions.get(pid, {}).get("name"), "worker": worker, "pid": pid, "start": start, "config_dir": config_dir}
 
 
@@ -143,9 +165,11 @@ def refresh(who):
     if not alive:
         for pid, entry in sessions.items():
             start = entry.get("sessionId") == who["session"] and process_start(pid)
-            if start and start in ("?", " ".join(entry.get("procStart", "?").split())):
-                who.update(pid=pid, start=start)
+            noted = noted_start(entry)
+            if start and start in ("?", noted):
                 alive = True
+                if noted != "?":
+                    who.update(pid=pid, start=noted)
     if alive:
         who["name"] = sessions.get(who["pid"], {}).get("name") or who["name"]
     return alive
@@ -206,32 +230,37 @@ def read_state():
 
 
 @contextlib.contextmanager
-def changing():
+def changing(patience=30):
     """The state, tidied, under a lock; written if the block ends well."""
+    global budget
     FOLDER.mkdir(parents=True, exist_ok=True)
     with open(FOLDER / "lock", "w") as lock:
-        end = time.monotonic() + 30
+        end = time.monotonic() + patience
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() > end:
-                    raise Error(f"{FOLDER / 'lock'} has been held for 30s")
+                    raise Error(f"{FOLDER / 'lock'} has been held for {show(patience)}")
                 time.sleep(0.05)
-        state = read_state()
-        before = json.dumps(state)
-        for line in tidy(state):
-            print(line, file=sys.stderr)
-        yield state
-        if json.dumps(state) != before or not STATE.exists():
-            new = STATE.with_suffix(".new")
-            with open(new, "w") as f:
-                json.dump(state, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(new, STATE)
+        budget = {}
+        try:
+            state = read_state()
+            before = json.dumps(state)
+            for line in tidy(state):
+                print(line, file=sys.stderr)
+            yield state
+            if json.dumps(state) != before or not STATE.exists():
+                new = STATE.with_suffix(".new")
+                with open(new, "w") as f:
+                    json.dump(state, f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(new, STATE)
+        finally:
+            budget = None
 
 
 def tidy(state):
@@ -282,10 +311,12 @@ def outside(needs, leases, state, config):
                         f"at least {show(limit - idle)} without the owner's input"))
     if "memory" in needs:
         free, reserve = free_memory(), gigabytes(config["memory_reserve"])
-        # a fresh lease's work is still growing; after 30s, measured, what it uses is missing from the free memory
+        # a fresh lease's work is still growing; after 30s what most work uses is missing from the free memory
         young = sum(x["amount"] for x in leases if x["resource"] == "memory" and now() - seconds(x["since"]) < 30)
         wanted = needs["memory"] + reserve + young
-        if free is not None and free < wanted:
+        if free is None:
+            out.append(("memory: can't tell how much is really free", "unknown, until the free memory can be read"))
+        elif free < wanted:
             out.append((f"memory: {free:.1f}G really free, less {reserve:g}G reserve" + (f" and {young:g}G just promised" if young else "")
                         + f"; {needs['memory']:g}G wanted", f"unknown, until {wanted:g}G are really free"))
     return out
@@ -414,9 +445,11 @@ def needed(a, config):
 def take(a, config):
     me, needs = require_session(a), needed(a, config)
     length, end = vars(a)["for"], time.monotonic() + a.wait
-    first = True
+    first, my_start = True, "?"
     while True:
-        with changing() as state:
+        if a.wait and my_start == "?":
+            my_start = process_start(os.getpid())
+        with changing(max(30, end - time.monotonic())) as state:
             why, stale = decide(state, me, needs, a.macos, length, config)
             left = end - time.monotonic()
             others = [w for w in state["queue"] if w["waiter"] != os.getpid()]
@@ -436,8 +469,12 @@ def take(a, config):
             elif left <= 0:
                 state["queue"] = others
             elif first:
-                state["queue"].append({**me, "waiter": os.getpid(), "waiter_start": process_start(os.getpid()), "needs": needs,
+                state["queue"].append({**me, "waiter": os.getpid(), "waiter_start": my_start, "needs": needs,
                                        "for": length, "why": a.why, "macos": a.macos, "since": stamp(now())})
+            else:
+                for w in state["queue"]:
+                    if w["waiter"] == os.getpid():
+                        w["waiter_start"] = my_start
         if not why:
             return 0
         if first or left <= 0:
@@ -537,7 +574,9 @@ def back(a, config):
 def status(a, config):
     with changing() as state:
         pass
-    me, idle, free = find_me(), owner_idle(), free_memory()
+    me, idle, free = None, owner_idle(), free_memory()
+    with contextlib.suppress(Error):
+        me = find_me()
     if a.json:
         for x in state["leases"]:
             left, quiet, stale = standing(x, config)
