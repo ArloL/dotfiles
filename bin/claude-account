@@ -37,9 +37,14 @@ HOUR = 3600
 WEEK = 7 * 24 * HOUR
 NO_ROOM = 75  # EX_TEMPFAIL, as lease
 PATIENCE = 10  # seconds for a new session to show up
-# All a new session gets, besides HOME, PATH and CLAUDE_CONFIG_DIR: what else is here may belong to the caller's session or
+# All a new session gets, besides HOME, PATH, CLAUDE_CONFIG_DIR and MARKS: what else is here may belong to the caller's session or
 # project, passwords too, and the first start hands it to every later session, as the background service keeps it
 PASSED_ON = re.compile(r"USER|LOGNAME|SHELL|TERM|LANG|LC_[A-Z]+|TMPDIR|SSH_AUTH_SOCK")
+# Claude Code's own marks that a session starts this one, not a person: without them it may be less careful
+MARKS = {"CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
+         "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_CODE_STARTER_HOLDS_CHAT_TEXT",
+         "CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE", "CLAUDE_CODE_STARTER_SAVES_NOTHING"}
+MARK = re.compile(r"[01]|true|false|[0-9a-f-]+([, ]+[0-9a-f-]+)*")  # a flag or session ids, never a path
 now = time.time
 
 
@@ -321,7 +326,7 @@ def start(a):
     refused = caller() and refused_to_caller(account, folder, a) or refusal(account, folder, a.prompt)
     if refused:
         raise Error(f"nothing started: {refused}")
-    env = {k: v for k, v in os.environ.items() if PASSED_ON.fullmatch(k)}
+    env = {k: v for k, v in os.environ.items() if PASSED_ON.fullmatch(k) or k in MARKS and MARK.fullmatch(v)}
     env.update(environment(account), HOME=HOME, PATH=tools())
     model = ["--model", a.model] if a.model else []
     before = noted(account)
