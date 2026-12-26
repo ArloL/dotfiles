@@ -41,7 +41,7 @@ Leave the app's code alone. Commit, push or open issues only when asked. Keep wo
 | **Bad:** how much better that moment would be without it | loses data, or work that is long to redo | can't finish, or is misled unnoticed | wrong turn, wait or a little retyping | hesitates | looks |
 | **Easy:** the fix, with its tests and what it could break | a line | one place | several places | a new part | a redesign |
 
-Rate for the app's users as its docs describe them; where they don't, some use large text or a screen reader, and a trouble only they have is rated for them. Seeing the screen isn't yet running into the trouble. Split a finding whose troubles need separate fixes. Multiply the three with a script; the product is the rank, highest first, and on a tie the worse one goes first. How a finding is known stays beside it in words, and what newcomers only predicted is checked before anyone fixes it. A fix that changes what the owner decided keeps its rank and is marked *yours to say*; deliberate departures from a guide aren't rated.
+Rate for the app's users as its docs describe them; where they don't, some use large text or a screen reader. A trouble only some have is rated for them. Seeing the screen isn't yet running into the trouble. Split a finding whose troubles need separate fixes. Multiply the three with a script; the product is the rank, highest first, and on a tie the worse one goes first. How a finding is known stays beside it in words, and what newcomers only predicted is checked before anyone fixes it. A fix that changes what the owner decided keeps its rank and is marked *yours to say*; deliberate departures from a guide aren't rated.
 
 ## Report
 
