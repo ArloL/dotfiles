@@ -3,7 +3,8 @@
 
 Of the accounts that account_guard.py lets into the folder: with at least 20 % of the five hours and more than 5 % of the
 week left, the one with most week left per hour to its reset; else the one with most of its five hours left, until 99 % of
-a window are used. Exit codes: 0 done, 75 wait for a reset, 2 refused, not known or error."""
+a window are used. Exit codes: 0 done, 75 wait for a reset, 2 refused, not known or error,
+3 started, but the session has not shown up: it may be running."""
 import argparse
 import contextlib
 import glob
@@ -37,6 +38,8 @@ HOUR = 3600
 WEEK = 7 * 24 * HOUR
 NO_ROOM = 75  # EX_TEMPFAIL, as lease
 PATIENCE = 10  # seconds for a new session to show up
+PATIENCE_WITH_ID = 60  # once claude has named its id, as this may be a busy machine
+MAY_RUN = 3
 # All a new session gets, besides HOME, PATH, CLAUDE_CONFIG_DIR and MARKS: what else is here may belong to the caller's session or
 # project, passwords too, and the first start hands it to every later session, as the background service keeps it
 PASSED_ON = re.compile(r"USER|LOGNAME|SHELL|TERM|LANG|LC_[A-Z]+|TMPDIR|SSH_AUTH_SOCK")
@@ -45,7 +48,7 @@ MARKS = {"CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CO
          "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_CODE_STARTER_HOLDS_CHAT_TEXT",
          "CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE", "CLAUDE_CODE_STARTER_SAVES_NOTHING"}
 MARK = re.compile(r"[01]|true|false|[0-9a-f-]+([, ]+[0-9a-f-]+)*")  # a flag or session ids, never a path
-now = time.time
+now, ticks, sleep = time.time, time.monotonic, time.sleep
 
 
 class Error(Exception):
@@ -301,18 +304,18 @@ def noted(account):
     return set(glob.glob(folder + "/jobs/*/state.json") + glob.glob(folder + "/sessions/*.json"))
 
 
-def shows_up(account, name, before):
-    """The id of the new session of this name, None if there is none in time."""
-    end = time.monotonic() + PATIENCE
+def shows_up(account, name, before, told):
+    """The id of the new session of this name, None if there is none in time. told: the id claude printed."""
+    end = ticks() + (PATIENCE_WITH_ID if told else PATIENCE)
     while True:
         for path in noted(account) - before:
             session = load(path)
             job = os.path.basename(path) == "state.json"
             if session.get("name") == name and (job or session.get("kind") == "bg"):
                 return os.path.basename(os.path.dirname(path)) if job else session.get("jobId") or name
-        if time.monotonic() > end:
+        if ticks() >= end:
             return None
-        time.sleep(0.1)
+        sleep(0.1)
 
 
 def start(a):
@@ -342,7 +345,12 @@ def start(a):
         text = said.read().strip() or "it said nothing"
     if ended:
         raise Error(f"claude ended with {ended}: {text}")
-    new = shows_up(account, a.name, before)
+    told = re.search(r"\b[0-9a-f]{8}\b", text)
+    new = shows_up(account, a.name, before, told)
+    if not new and told:
+        print(f"claude-account: {a.name} on {account}: {told[0]} may be running, look before you start again: "
+              f"{command_on(account)} attach {told[0]}\n{text}", file=sys.stderr)
+        return MAY_RUN
     if not new:
         raise Error(f"no session {a.name} showed up on {account} within {PATIENCE} s; claude: {text}")
     print(f"{account}: {a.name}\n{answer['why']}\nlook at it: {command_on(account)} attach {new}\n{text}")
