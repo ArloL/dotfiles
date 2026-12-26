@@ -16,7 +16,9 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,10 +36,10 @@ EARLY_RESET_DROP = 10  # as cclogged: a week this many points lower in a later 5
 HOUR = 3600
 WEEK = 7 * 24 * HOUR
 NO_ROOM = 75  # EX_TEMPFAIL, as lease
-# Say that a session starts this one, not a person. They stay, as Claude Code may be more careful because of them.
-STARTER = re.compile(r"CLAUDE_CODE_(CHILD_SESSION|SESSION_ATTENDED|LAUNCHED_BY_SESSION_IDS|STARTER_\w+)")
-# The starting session's own, and keys or addresses that would replace the account's login
-OWN = re.compile(r"CLAUDE|ANTHROPIC_|AI_AGENT$|PLANNOTATOR_")
+PATIENCE = 10  # seconds for a new session to show up
+# All a new session gets, besides HOME, PATH and CLAUDE_CONFIG_DIR: what else is here may belong to the caller's session or
+# project, passwords too, and the first start hands it to every later session, as the background service keeps it
+PASSED_ON = re.compile(r"USER|LOGNAME|SHELL|TERM|LANG|LC_[A-Z]+|TMPDIR|SSH_AUTH_SOCK")
 now = time.time
 
 
@@ -63,6 +65,15 @@ def tilde(path):
     return "~" + path[len(HOME):] if guard.under(path, HOME) else path
 
 
+def load(path):
+    """The object in a JSON file, {} if it can't be read."""
+    with contextlib.suppress(OSError, ValueError):
+        with open(path, encoding="utf-8") as file:
+            found = json.load(file)
+        return found if isinstance(found, dict) else {}
+    return {}
+
+
 def config_dir(account):
     return os.path.join(HOME, ACCOUNTS[account])
 
@@ -74,24 +85,31 @@ def list_path():
 # --- usage, from cclogged's logs -----------------------------------------------------------
 
 def readings(account):
-    """This week's, oldest first."""
-    found = []
+    """This week's, oldest first, and how many logs could not be read to their end."""
+    found, unreadable = [], 0
     logs = [p for p in glob.glob(glob.escape(config_dir(account)) + "/usage/*.jsonl*") if p.endswith((".jsonl", ".jsonl.gz"))]
     for path in sorted(logs)[-9:]:
-        with (gzip.open if path.endswith(".gz") else open)(path, "rt", errors="replace") as log:
-            for line in log:
-                if '"pct"' in line:
-                    with contextlib.suppress(ValueError, KeyError, TypeError):
-                        r = json.loads(line)
-                        if r["kind"] == "pct":
-                            at = datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-                            found.append({**r, "at": at, "h5_resets": r.get("h5_resets") or 0})
-    return sorted(found, key=lambda r: r["at"])
+        try:
+            with (gzip.open if path.endswith(".gz") else open)(path, "rt", errors="replace") as log:
+                for line in log:
+                    if '"pct"' in line:
+                        with contextlib.suppress(ValueError, KeyError, TypeError):
+                            found += reading(json.loads(line))
+        except (OSError, EOFError, zlib.error):
+            unreadable += 1
+    return sorted(found, key=lambda r: r["at"]), unreadable
+
+
+def reading(r):
+    if r["kind"] != "pct" or any(isinstance(r.get(k), bool) or not isinstance(r.get(k) or 0, (int, float)) for k in ("h5", "d7", "h5_resets", "d7_resets")):
+        return []
+    at = datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    return [{**r, "at": at, "h5_resets": r.get("h5_resets") or 0}]
 
 
 def usage(account):
     """Percent left and the resets, or None without a reading. Idle sessions repeat old, lower values: the highest counts."""
-    found = readings(account)
+    found, unreadable = readings(account)
     weeks = [r for r in found if r.get("d7") is not None and r.get("d7_resets")]
     if not weeks:
         return None
@@ -112,7 +130,7 @@ def usage(account):
         d7, d7_resets = 0, d7_resets + WEEK * ((now() - d7_resets) // WEEK + 1)
     return {"h5_left": 100 - h5, "h5_resets": h5_resets, "d7_left": 100 - d7, "d7_resets": int(d7_resets),
             "d7_left_per_hour": round((100 - d7) * HOUR / (d7_resets - now()), 2), "read": iso(found[-1]["at"]),
-            "read_seconds_ago": round(now() - found[-1]["at"])}
+            "read_seconds_ago": round(now() - found[-1]["at"]), "unreadable_logs": unreadable}
 
 
 def usable_from(u):
@@ -142,17 +160,25 @@ def choose(folder, wanted=None):
     for name in ACCOUNTS:
         refused = refusal(name, folder)
         accounts[name] = {"allowed": not refused, "refused": refused, "usage": usage(name)}
-    answer = {"folder": folder, "account": None, "case": None, "why": None, "wait_for": None, "wait_until": None, "accounts": accounts}
+    root = trust_folder(folder)
+    answer = {"folder": folder, "account": None, "case": None, "why": None, "wait_for": None, "wait_until": None, "trust_missing": {}, "accounts": accounts}
     allowed = [name for name in ACCOUNTS if accounts[name]["allowed"]]
     if wanted and wanted not in allowed or not allowed:
         return {**answer, "why": accounts[wanted or "private"]["refused"]}
+    distrusted = [name for name in ([wanted] if wanted else allowed) if not trusted(name, root)]
+    allowed = [name for name in allowed if name not in distrusted]
+    answer["trust_missing"] = {name: f"cd {shell_path(root)} && {command_on(name)}" for name in distrusted}
+    distrust = "; ".join(f"{tilde(root)} isn't trusted on {name}, and only the owner may answer that: in a terminal {command}, "
+                         "answer the question, leave with /exit" for name, command in answer["trust_missing"].items())
+    if not allowed or wanted in distrusted:
+        return {**answer, "why": distrust}
     known = {name: accounts[name]["usage"] for name in allowed if accounts[name]["usage"]}
     unknown = [name for name in allowed if name not in known]
-    missing = f"; no reading for {unknown[0]}" if unknown else ""
+    missing = (f"; no reading for {unknown[0]}" if unknown else "") + (f"; passed over: {distrust}" if distrust else "")
     if wanted:
         return {**answer, "account": wanted, "case": "asked", "why": f"asked for; {describe(known[wanted]) if wanted in known else 'no reading'}"}
     if not known:
-        return {**answer, "why": f"no reading of the usage of {' or '.join(unknown)} yet, so no choice; name one with --account"}
+        return {**answer, "why": f"no reading of the usage of {' or '.join(unknown)} yet, so no choice; name one with --account{'; ' * bool(distrust)}{distrust}"}
     waits = {name: usable_from(u) for name, u in known.items()}
     usable = [name for name in known if waits[name] is None]
     if not usable:
@@ -166,17 +192,42 @@ def choose(folder, wanted=None):
         case, text, best = "rest", "little left, most of the 5 h", max(usable, key=lambda name: known[name]["h5_left"])
     if len(usable if case == "rest" else roomy) == 1:
         text = "room" if roomy else "little left"
-        text += ", the only one allowed" if len(allowed) == 1 else ", the only one"
+        text += ", the only one allowed" if len(allowed) == 1 and not distrusted else ", the only one"
     others = "".join(f"; {name}: {describe(known[name])}" for name in known if name != best)
     return {**answer, "account": best, "case": case, "why": f"{text}: {describe(known[best])}{others}{missing}"}
 
 
 def describe(u):
     old = f", read {span(u['read_seconds_ago'])} ago" if u["read_seconds_ago"] > HOUR else ""
+    old += f", {u['unreadable_logs']} logs unreadable" if u["unreadable_logs"] else ""
     return f"{u['h5_left']:g} % of 5 h and {u['d7_left']:g} % of the week left, {u['d7_left_per_hour']} % per hour to its reset{old}"
 
 
+def trust_folder(folder):
+    """Where Claude Code keeps the trust for this one: at the main repository, also of a linked worktree. That trust of a
+    folder above holds too is not known, so it doesn't count here."""
+    around = guard.Folders(None, HOME).around(folder)
+    return os.path.realpath(around[0].main) if around else folder
+
+
+def trusted(account, folder):
+    """Whether the owner has answered Claude Code's trust question for exactly this folder."""
+    entry = load(os.path.join(HOME if account == "private" else config_dir(account), ".claude.json")).get("projects")
+    entry = entry.get(folder) if isinstance(entry, dict) else None
+    return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
+
+
+def command_on(account):
+    return "claude" if account == "private" else f"CLAUDE_CONFIG_DIR=~/{ACCOUNTS[account]} claude"
+
+
+def shell_path(folder):
+    return tilde(folder) if shlex.quote(folder) == folder else shlex.quote(folder)
+
+
 def existing(folder):
+    if not folder:
+        raise Error("which folder?")
     folder = os.path.realpath(os.path.expanduser(folder))
     if not os.path.isdir(folder):
         raise Error(f"{folder} is no folder")
@@ -223,22 +274,46 @@ def refused_to_caller(account, folder, a):
                   "session_id": session, "transcript_path": log[0] if log else ""}, os.environ)
 
 
-def trusted(account, folder):
-    """Whether the owner has answered Claude Code's trust question for the folder or one above it."""
-    try:
-        with open(os.path.join(HOME if account == "private" else config_dir(account), ".claude.json"), encoding="utf-8") as file:
-            projects = json.load(file)["projects"]
-        return any(projects.get(str(f), {}).get("hasTrustDialogAccepted") is True for f in (Path(folder), *Path(folder).parents))
-    except (OSError, ValueError, KeyError, AttributeError):
-        return False
+def tools():
+    """PATH without folders of projects, of tool versions a project chose, and of the calling session."""
+    kept = []
+    for folder in os.environ.get("PATH", "").split(":"):
+        real = os.path.realpath(folder)
+        if guard.under(guard.norm(real), guard.norm(HOME)):
+            inner = os.path.relpath(real, HOME) + "/"
+            fits = re.match(r"(\.|bin/|Library/)", inner) and not re.match(r"\.claude|.*/mise/installs/", inner) \
+                and not guard.Folders(None, HOME).around(real)
+        else:
+            fits = not any(guard.under(guard.norm(real), guard.norm(os.path.realpath(t))) for t in guard.TEMPS)
+        if folder.startswith("/") and fits and folder not in kept:
+            kept.append(folder)
+    return ":".join(kept) or "/usr/bin:/bin"
 
 
-def command_on(account):
-    return "claude" if account == "private" else f"CLAUDE_CONFIG_DIR=~/{ACCOUNTS[account]} claude"
+def noted(account):
+    """The files Claude Code keeps on its sessions."""
+    folder = glob.escape(config_dir(account))
+    return set(glob.glob(folder + "/jobs/*/state.json") + glob.glob(folder + "/sessions/*.json"))
+
+
+def shows_up(account, name, before):
+    """The id of the new session of this name, None if there is none in time."""
+    end = time.monotonic() + PATIENCE
+    while True:
+        for path in noted(account) - before:
+            session = load(path)
+            job = os.path.basename(path) == "state.json"
+            if session.get("name") == name and (job or session.get("kind") == "bg"):
+                return os.path.basename(os.path.dirname(path)) if job else session.get("jobId") or name
+        if time.monotonic() > end:
+            return None
+        time.sleep(0.1)
 
 
 def start(a):
     folder = existing(a.folder)
+    if not a.prompt.strip():
+        raise Error("nothing started: the prompt is empty")
     answer = choose(folder, a.account)
     account = answer["account"]
     if not account:
@@ -246,48 +321,50 @@ def start(a):
     refused = caller() and refused_to_caller(account, folder, a) or refusal(account, folder, a.prompt)
     if refused:
         raise Error(f"nothing started: {refused}")
-    if not trusted(account, folder):
-        raise Error(f"nothing started: {tilde(folder)} isn't trusted on {account} yet, and only the owner may answer that. In a terminal: "
-                    f"cd {tilde(folder) if shlex.quote(folder) == folder else shlex.quote(folder)} && {command_on(account)}, answer the question, leave with /exit. Then start again.")
-    env = {k: v for k, v in os.environ.items() if STARTER.match(k) or not OWN.match(k)}
-    env.update(environment(account))
+    env = {k: v for k, v in os.environ.items() if PASSED_ON.fullmatch(k)}
+    env.update(environment(account), HOME=HOME, PATH=tools())
     model = ["--model", a.model] if a.model else []
-    done = subprocess.run(["claude", "--bg", "--name", a.name, *model, "--", a.prompt], cwd=folder, env=env,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if done.returncode:
-        raise Error(f"claude ended with {done.returncode}: {done.stdout.strip()}")
-    print(f"{account}: {a.name}\n{answer['why']}\nlook at it: {command_on(account)} attach {a.name}\n{done.stdout.strip()}")
+    before = noted(account)
+    with tempfile.TemporaryFile("w+", errors="replace") as said:  # no pipe: what claude leaves running may keep it open
+        try:
+            ended = subprocess.run(["claude", "--bg", "--name", a.name, *model, "--", a.prompt], cwd=folder, env=env, timeout=60,
+                                   stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT).returncode
+        except subprocess.TimeoutExpired:
+            ended = "no answer in 60 s"
+        except FileNotFoundError:
+            raise Error("nothing started: no `claude` in PATH, folders of projects left out")
+        said.seek(0)
+        text = said.read().strip() or "it said nothing"
+    if ended:
+        raise Error(f"claude ended with {ended}: {text}")
+    new = shows_up(account, a.name, before)
+    if not new:
+        raise Error(f"no session {a.name} showed up on {account} within {PATIENCE} s; claude: {text}")
+    print(f"{account}: {a.name}\n{answer['why']}\nlook at it: {command_on(account)} attach {new}\n{text}")
     return 0
 
 
 # --- status --------------------------------------------------------------------------------
 
-def load(path):
-    with contextlib.suppress(OSError, ValueError):
-        with open(path, encoding="utf-8") as file:
-            found = json.load(file)
-        return found if isinstance(found, dict) else {}
-    return {}
-
-
 def running(account):
     """What Claude Code notes about its background sessions, one file per process, without those left by dead ones."""
-    noted = [load(path) for path in glob.glob(glob.escape(config_dir(account)) + "/sessions/*.json")]
-    noted = {str(n["pid"]): n for n in noted if n.get("kind") == "bg" and n.get("pid")}
-    if not noted:
+    files = [load(path) for path in glob.glob(glob.escape(config_dir(account)) + "/sessions/*.json")]
+    noting = {str(n["pid"]): n for n in files if n.get("kind") == "bg" and n.get("pid")}
+    if not noting:
         return []
-    listed = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(noted)], capture_output=True, text=True, timeout=30,
+    listed = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(noting)], capture_output=True, text=True, timeout=30,
                             env={"TZ": "UTC", "LC_ALL": "C", "PATH": "/usr/bin:/bin"}).stdout
     started = {pid: " ".join(rest) for pid, *rest in (line.split() for line in listed.splitlines() if line.strip())}
-    return [n for pid, n in noted.items() if pid in started and started[pid] == " ".join((n.get("procStart") or started[pid]).split())]
+    return [n for pid, n in noting.items() if pid in started and started[pid] == " ".join((n.get("procStart") or started[pid]).split())]
 
 
 def hidden(account, session, folders):
-    """From private a work-only session is only a "work session"; also one on work in a folder not open to private."""
+    """From private a work-only session is only a "work session"; also one on work in a folder not open to private,
+    or whose job file can't be read."""
     job = load(os.path.join(config_dir(account), "jobs", str(session.get("jobId")), "state.json"))
-    places = [p for p in (session.get("cwd"), job.get("cwd"), job.get("linkScanPath")) if p]
+    places = [p for p in (session.get("cwd"), job.get("cwd"), job.get("originCwd"), job.get("linkScanPath")) if p]
     kinds = {folders.of(p)[0] for p in places} if folders and places else {"work"}
-    return "work" in kinds or account == "work" and not kinds <= {"either", "ordinary"}
+    return "work" in kinds or account == "work" and (not job.get("cwd") or not kinds <= {"either", "ordinary"})
 
 
 def sessions():
