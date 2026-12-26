@@ -155,6 +155,14 @@ class Pick(Case):
         self.assertEqual((code, answer["account"]), (2, None))
         self.assertIn("either owner github.com/nobody", answer["why"])
 
+    def test_account_only_among_the_allowed_but_without_room_or_reading(self):
+        self.reading("private", 95, 10)
+        code, answer = self.pick(self.firm, "--account", "private")
+        self.assertEqual((code, answer["account"]), (2, None))
+        self.assertIn("work only", answer["why"])
+        for name in "private", "work":
+            self.assertEqual(self.pick(self.mine, "--account", name)[1]["account"], name)
+
     def test_a_missing_list_or_folder(self):
         self.reading("private", 0, 0)
         self.assertEqual(self.run_it("pick", self.home / "nowhere")[0], 2)
@@ -359,6 +367,8 @@ class Start(Case):
         work = {**inside, "CLAUDE_CONFIG_DIR": str(self.config["work"])}
         with at(self.firm):
             self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
+        with at(self.mine):  # where it began isn't known
+            self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
         log = self.config["work"] / "projects/x/s.jsonl"
         log.parent.mkdir(parents=True)
         log.write_text(json.dumps({"cwd": str(self.firm)}) + "\n")
@@ -366,6 +376,9 @@ class Start(Case):
             self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
             code, out = self.start(self.firm, prompt=f"Read {self.brief}", **inside)
             self.assertEqual(code, 0, out)
+        log.write_text(json.dumps({"cwd": str(self.mine)}) + "\n")
+        with at(self.mine):  # a session on work that began in a repository for both
+            self.assertEqual(self.start(self.mine, **work)[0], 0)
 
     def test_a_prompt_the_new_session_would_be_refused(self):
         self.assertEqual((self.start(self.mine, prompt="look at @~/firm/app/now.md")[0], self.called()), (2, None))
