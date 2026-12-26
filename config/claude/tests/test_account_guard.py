@@ -24,6 +24,7 @@ either folder ~/Code/diary
 either folder ~/Code/fork
 either folder ~/plans
 neither folder ~/Code/closed
+either clones ~/Code/trove
 """
 WORK = "~/.claude-work"
 
@@ -151,6 +152,31 @@ class Folders(Case):
         self.refused(self.prompt(self.repo("plans/x", "https://github.com/Acme-Corp/x")))
         self.allowed(self.prompt(self.repo("plans/y")))
         self.refused(self.prompt(self.repo("plans/z", "https://github.com/stranger/x")))
+
+    def test_clones(self):
+        for i, urls in enumerate((("https://github.com/stranger/x",), ("git@github.com:stranger/x.git", "https://GitHub.com/other/x"))):
+            clone = self.repo(f"Code/trove/deep/x{i}", *urls)
+            for account in None, WORK:
+                self.allowed(self.prompt(clone, account))
+            self.allowed(self.bash(f"cat {clone}/README.md; grep -r x ~/Code/trove"))
+        self.allowed(self.prompt(self.worktree(clone, "trees/x1")))
+        self.allowed(self.prompt(self.home / "Code/trove"))
+
+    def test_clones_that_are_refused(self):
+        for i, urls in enumerate(((), ("https://gitlab.com/stranger/x",), ("https://github.com/stranger/x", "https://gitlab.com/a/x"),
+                                  ("https://github.com.evil.example/a/x",), (str(self.stray),))):
+            self.refused(self.prompt(self.repo(f"Code/trove/y{i}", *urls)), "not named")
+        self.refused(self.prompt(self.repo("Code/trove", "https://github.com/stranger/x")), "not named")
+        self.refused(self.prompt(self.repo("Code/troves/x", "https://github.com/stranger/x")), "not named")
+
+    def test_clones_stay_work_only_or_closed(self):
+        self.refused(self.prompt(self.repo("Code/trove/z", "https://github.com/stranger/x", "https://github.com/Acme-Corp/x")), "work only")
+        self.list.write_text(LIST + "either clones ~/Code/acme\neither clones ~/Code/closed\n")
+        self.refused(self.prompt(self.repo("Code/acme/pub", "https://github.com/stranger/x")), "work only")
+        self.refused(self.prompt(self.repo("Code/closed/pub", "https://github.com/stranger/x")), "neither")
+        for line in "work-only clones ~/Code/x", "neither clones ~/Code/x", "either clones github.com/x":
+            self.list.write_text(LIST + line)
+            self.refused(self.prompt(self.own), "broken")
 
     def test_remote_spellings(self):
         for i, url in enumerate(("ssh://git@github.com:22/Acme-Corp/x.git", "HTTPS://user:pw@GitHub.com/acme-corp/x",

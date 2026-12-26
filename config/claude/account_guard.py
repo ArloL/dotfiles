@@ -8,6 +8,7 @@ The list names folders and owners, so it lives outside this public repository:
     work-only owner github.com/employer  or a host alone
     either owner github.com/me
     either folder ~/some/repository      also what lies below it, if it has no remote
+    either clones ~/some/folder          the repositories below it whose remotes are all on github.com
     neither folder ~/another/folder      no account, for everything below it
 
 Whatever isn't named may be opened by no account. Only the hook's own command line
@@ -76,7 +77,7 @@ def first_cwd(transcript):
 class List:
     def __init__(self, path, home):
         self.path, self.spelled = path, {}
-        self.folders, self.owners = {"neither": [], "work-only": [], "either": []}, {"work-only": [], "either": []}
+        self.folders, self.owners = {"neither": [], "work-only": [], "either": [], "clones": []}, {"work-only": [], "either": []}
         try:
             with open(path, encoding="utf-8") as file:
                 lines = file.read().splitlines()
@@ -86,11 +87,11 @@ class List:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            match = re.fullmatch(r"(neither|work-only|either)\s+(folder|owner)\s+(\S.*)", line)
-            value = match and match[3]
-            if match and match[2] == "folder" and re.match(r"~?/", value):
+            match = re.fullmatch(r"(neither|work-only|either)\s+(folder|owner)\s+(\S.*)|either\s+(clones)\s+(\S.*)", line)
+            value = match and (match[3] or match[5])
+            if match and match[2] != "owner" and re.match(r"~?/", value):
                 folder = os.path.realpath(home + value[1:] if value[0] == "~" else value)
-                self.folders[match[1]].append(norm(folder))
+                self.folders[match[1] or match[4]].append(norm(folder))
                 self.spelled[norm(folder)] = folder
             elif match and match[2] == "owner" and match[1] != "neither" and re.fullmatch(r"[\w-]+(\.[\w-]+)+(/[\w.-]+)*", value):
                 self.owners[match[1]].append(value.casefold())
@@ -261,9 +262,11 @@ class Folders:
             return "neither", None
         if any(self.work_folder(p) for p in places):
             return "work", None
-        strangers = []
+        strangers, main = [], norm(os.path.realpath(repository.main))
+        clone = any(under(main, f) and main != f for f in self.names.folders["clones"])
         for url in repository.remotes:
             key, path = remote_key(url)
+            clone = clone and path is None and key.startswith("github.com/")
             if path is not None:
                 path = os.path.realpath(os.path.join(repository.main, os.path.expanduser(path)))
                 kind = self.of(path)[0] if depth < 3 else "unnamed"
@@ -275,7 +278,7 @@ class Folders:
                 return "work", None
             if kind != "either":
                 strangers.append(line)
-        if any(p in self.names.folders["either"] for p in places):
+        if clone and repository.remotes or any(p in self.names.folders["either"] for p in places):
             return "either", None
         if strangers:
             return "unnamed", strangers[0]
