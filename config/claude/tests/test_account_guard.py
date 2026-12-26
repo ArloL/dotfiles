@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -468,6 +469,46 @@ class Shell(Case):
             "cd ~/Code && python3 -c \"import glob; glob.glob('*/x')\"", "docker run -v $HOME:/h x",
             "python3 -c \"import os; os.walk(os.path.expanduser('~/Code'))\"",
         ))
+
+    def test_search_that_leaves_the_closed_folders_out(self):
+        for name in "far", "loose", "stray":
+            shutil.rmtree(self.home / "Code" / name)
+        a, c = "~/Code/acme", "~/Code/closed"
+        self.all_allowed((
+            f"find ~/Code -path {a} -prune -o -path {c} -prune -o -name x -print",
+            f"find ~/Code \\( -path {a} -o -path {c} \\) -prune -o -type f -exec grep -l x {{}} +",
+            "find ~/Code -type d \\( -name acme -o -name closed \\) -prune -o -name x", "find ~ -name Code -prune -o -name x",
+            "cd ~/Code && find . -path ./acme -prune -o -path ./closed -prune -o -print",
+            "find ~/Code -name x -not -path '*/acme/*' -not -path '*/closed/*'", "find ~/Code ! -path '*/acme*' ! -path '*/closed*'",
+            "find ~/Code -type f -not \\( -path '*/acme/*' -o -path '*/closed/*' \\) -exec cat {} +",
+            "grep -r --exclude-dir=acme --exclude-dir=closed x ~/Code", "grep -rn --exclude-dir={acme,closed} x ~/Code",
+            "cd ~/Code && grep -r --exclude-dir acme --exclude-dir 'clo*' x .", "grep -r --exclude-dir=Code x ~",
+            "rg -g '!acme' -g '!closed' x ~/Code", "rg x ~/Code -g'!acme/' --glob='!**/closed/**' -g '*.md'",
+            "rg --glob '!{acme,closed}' x ~/Code", "cd ~/Code && rg x -g '!acme/**' -g '!/closed'", "fd -E acme -E closed x ~/Code",
+        ))
+
+    def test_search_that_does_not_surely_leave_them_out(self):
+        self.list.write_text(LIST.replace("neither folder ~/Code/closed", ""))
+        for name in "far", "loose", "stray":
+            shutil.rmtree(self.home / "Code" / name)
+        a = "-path ~/Code/acme"
+        self.all_refused((
+            f"find ~/Code {a} -o -name x", f"find ~/Code {a} -prune , -name x", f"find ~/Code -name x -o {a} -prune", f"find ~/Code -depth {a} -prune -o -print",
+            f"find ~/Code {a} -prune -o -name x -delete", f"find ~/Code -mindepth 2 {a} -prune -o -name x",
+            f"find ~/Code {a} -name y -prune -o -name x", "find ~/Code -path ./acme -prune -o -name x",
+            "find ~/Code -path ~/Code/acme/app -prune -o -name x", "find ~/Code -path '~/Code/acme' -prune -o -name x", "find ~/Code -path \"$x\" -prune -o -name x",
+            "find ~/Code -not -path '*/acme/*' -name x -o -name y", "find ~/Code -not -path '*/acme/*.md'", "find ~/Code -not -name acme",
+            "find ~/Code -exec cat {} + -not -path '*/acme/*'", "find ~/Code -not -path '*/acme/*' -exec cat {}/x +",
+            "find ~/Code -path '*/acme/*'", "find -L ~/Code -name x", f"find ~/Code/acme {a} -prune -o -name x",
+            "grep -r --exclude-dir=acm x ~/Code", "grep -r --exclude=acme x ~/Code", "grep -r x --exclude-dir=acme ~/Code/acme",
+            "grep -r --exclude-dir='{acme,b}' x ~/Code", "rg -g acme x ~/Code", "rg -g '!acme' -g 'a*' x ~/Code", "rg -g '!acme/**' x ~/Code",
+            "rg -g '!acme/*.md' x ~/Code", "rg -g '!acme' -g \"$g\" x ~/Code", "grep -r --exclude-dir=acme x ~/Code; grep -r x ~/Code",
+            "rg -g '!acme' x ~/Code; python3 -c \"import os; os.walk('$HOME/Code')\"", "tar --exclude acme -cf /tmp/x ~/Code",
+        ))
+
+    def test_every_refusal_of_a_search_names_the_way_out(self):
+        for name in "acme", "closed", "stray":
+            self.refused(self.bash(f"grep -r x ~/Code/{name}"), "name the folders to search")
 
     def test_go_on(self):
         self.all_allowed((

@@ -312,19 +312,25 @@ class Folders:
         inner = folder[len(self.home):]
         return under(folder, self.home) and "/." not in inner and not inner.startswith("/Library/") and not self.temporary(folder)
 
-    def below(self, folder, depth=None, work=False):
-        """The first closed place a search from this folder gets into; work: for a work-only session."""
-        here = norm(os.path.realpath(folder))
+    def below(self, folder, depth=None, work=False, left_out=None):
+        """The first closed place a search from this folder gets into; work: for a work-only session.
+        left_out tells whether the search surely leaves out a folder below, given relative to this one."""
+        real = os.path.realpath(folder)
+        here = norm(real)
+
+        def out(path):
+            return bool(left_out) and left_out(real, path[len(real):].strip("/"))
+
         for root, spelled, kind in self.roots(here, work):
             if under(root, here) and root != here and (
-                    depth is None or depth > root[len(here):].strip("/").count("/") + 1):
+                    depth is None or depth > root[len(here):].strip("/").count("/") + 1) and not out(spelled):
                 return kind, spelled, None
         if work:
             return None
         projects = os.path.join(self.home, ".claude/projects")
         if under(norm(projects), here) and depth is None:
             for name in self.children(projects):
-                if self.work_slug(name):
+                if self.work_slug(name) and not out(os.path.join(os.path.realpath(projects), name)):
                     return "work", os.path.join(projects, name), None
         if self.around(os.path.realpath(folder)):
             return None
@@ -336,7 +342,7 @@ class Folders:
                 child = os.path.join(parent, name)
                 if os.path.lexists(os.path.join(child, ".git")):
                     kind, root, line = self.of(child)
-                    if (depth is None or depth > level) and self.closed(kind, root):
+                    if (depth is None or depth > level) and self.closed(kind, root) and not out(child):
                         return kind, root, line
                 elif level < 2 and not name.startswith(".") and os.path.isdir(child):
                     todo.append((child, level + 1))
@@ -368,7 +374,7 @@ class Session:
         self.names, self.home, self.env = names, home, env
         transcript = event.get("transcript_path") or ""
         self.folders = Folders(names, home, temps, event.get("session_id") or "", transcript)
-        self.cwd = event.get("cwd") or "/"
+        self.cwd, self.left_out = event.get("cwd") or "/", None
         self.account = self.account_of(env.get("CLAUDE_CONFIG_DIR"))
         if not self.account:
             raise Refused(f"{env.get('CLAUDE_CONFIG_DIR')!r} is no known account. "
@@ -399,12 +405,12 @@ class Session:
                           f"cd FOLDER && CLAUDE_CONFIG_DIR=~/.claude-work claude --bg 'Read PATH'")
 
     def refuse_neither(self, root):
-        raise Refused(f"{self.folders.tilde(root)} is for neither account, says {self.names.path}. Leave it out; "
-                      "only the user may change that.")
+        raise Refused(f"{self.folders.tilde(root)} is for neither account, says {self.names.path}. Leave it out "
+                      "(name the folders to search); only the user may change that.")
 
     def refuse_unnamed(self, root, line):
         raise Refused(f"{self.folders.tilde(root)} is not named in {self.names.path}, so no account may open it. "
-                      f"Only the user may add a line there, for example: {line}")
+                      f"Leave it out (name the folders to search). Only the user may add a line there, for example: {line}")
 
     def refuse_work(self, what):
         raise Refused(f"{what} is work only and this session wasn't started for it. Leave it out (name the folders to search), "
@@ -427,7 +433,7 @@ class Session:
         else:
             place = self.folders.of(path)
             if place[0] != "neither" and mode == "search" and (self.work or not self.folders.closed(place[0], place[1])):
-                place = self.folders.below(path, depth, self.work) or place
+                place = self.folders.below(path, depth, self.work, self.left_out) or place
         if place[0] == "neither":
             self.refuse_neither(place[1])
         if mode == "write" and under(path, self.home + "/.claude-work/plans") and not os.path.lexists(path):
@@ -895,7 +901,7 @@ def output(items):
 
 
 def quote(text):
-    return re.sub(r"[*?\[\]{}]", lambda m: chr(QUOTED + ord(m[0])), text)
+    return re.sub(r"[*?\[\]{}~]", lambda m: chr(QUOTED + ord(m[0])), text)
 
 
 def plain(text):
@@ -913,6 +919,112 @@ def braces(text):
     return [w for part in match[1].split(",")[:50] for w in braces(text[:match.start()] + part + text[match.end():])][:200]
 
 
+LEAVES_OUT = {**dict.fromkeys(("grep", "egrep", "fgrep", "ggrep", "zgrep"), ("--exclude-dir",)), "rg": ("-g", "--glob"),
+              "fd": ("-E", "--exclude"), "ag": ("--ignore-dir",), "ack": ("--ignore-dir",)}
+
+
+def left_out_by_name(program, args, cwd):
+    """For grep --exclude-dir=x, rg -g '!x', fd -E x: whether a folder below the start is surely left out; the last glob wins."""
+    given, options = [], LEAVES_OUT.get(program, ())
+    for i, arg in enumerate(args):
+        for option in options:
+            if arg == option and i + 1 < len(args):
+                given.append(plain(args[i + 1]))
+            elif arg.startswith(option + "=") or len(option) == 2 and arg.startswith(option) and arg != option:
+                given.append(plain(arg[len(option):].lstrip("=")))
+    if program in ("rg", "fd"):
+        given = [glob for value in given for glob in braces(value)]
+
+    def left_out(start, folder):
+        parts, out = folder.split("/"), False
+        for glob in given:
+            leaves = program != "rg" or glob.startswith("!")
+            name = glob[1:] if program == "rg" and leaves else glob
+            if not leaves:
+                out = out and "/" not in name and UNKNOWN not in name and not any(fnmatch.fnmatchcase(p, name) for p in parts)
+                continue
+            floating = "/" not in name.rstrip("/") or name.startswith("**/")
+            if program in ("rg", "fd"):
+                name = re.sub(r"^\*\*/", "", re.sub(r"/(\*\*?)?$", "", name))
+            if UNKNOWN in name or not name:
+                continue
+            if "/" not in name and floating:
+                out = out or any(fnmatch.fnmatchcase(p, name) for p in parts)
+            elif program == "rg" and cwd and not floating and not GLOB.search(name):
+                out = out or under(os.path.join(start, folder), os.path.normpath(os.path.join(os.path.realpath(cwd), name.lstrip("/"))))
+        return out
+
+    return left_out if given else None
+
+
+FIND_ACTIONS = re.compile(r"-(exec|execdir|ok|okdir|print|print0|printf|fprint|fprint0|fprintf|ls|fls|prune|quit|exit|rm)$")
+
+
+def left_out_by_find(words, start, folder, home):
+    """Whether find surely keeps out of a folder below the start. Two forms count, one after the other:
+    TEST -prune -o ... at the beginning, and later -not -path 'X*' with no -o beside it and no action before it."""
+    words = [UNKNOWN if GLOB.search(w) else plain(re.sub("^~(?=/|$)", home, w)) for w in words]
+    if {"-depth", "-d", "-delete", "-mindepth"} & set(words):
+        return False
+    above = list(itertools.accumulate(folder.split("/"), "{}/{}".format))
+    ways = [[f"{begin}/{part}" for part in above] for begin in {start, start.rstrip("/")}]  # find /a/ may say /a//b
+    either, at = ("-o", "-or"), 0
+
+    def tests(at):
+        """[(option, pattern)] joined by -o, in brackets or a single one, and where they end."""
+        found, bracket = [], words[at:at + 1] == ["("]
+        at += bracket
+        while words[at:at + 1] and words[at] in ("-path", "-wholename", "-name") and at + 1 < len(words):
+            found.append((words[at], words[at + 1]))
+            at += 2
+            if not bracket or words[at:at + 1] == [")"]:
+                return found, at + bracket
+            if words[at] not in either if at < len(words) else True:
+                break
+            at += 1
+        return [], at
+
+    def matches(test, path, below=False):
+        option, pattern = test
+        if UNKNOWN in pattern or below and (option == "-name" or not pattern.endswith("*")):
+            return False
+        return fnmatch.fnmatchcase(os.path.basename(path) if option == "-name" else path + "/" * below, pattern)
+
+    while words[at:at + 1] == ["-maxdepth"]:
+        at += 2
+    while True:
+        folders = 2 * (words[at:at + 2] == ["-type", "d"])
+        found, end = tests(at + folders)
+        end += 2 * (words[end:end + 2] == ["-type", "d"])
+        if not found or words[end:end + 1] != ["-prune"] or words[end + 1:end + 2] not in (["-o"], ["-or"]):
+            break
+        if all(any(matches(test, path) for test in found for path in paths) for paths in ways):
+            return True
+        at = end + 2
+
+    level, acted, files, out, runs = 0, False, False, False, False
+    while at < len(words):
+        word = words[at]
+        level += (word == "(") - (word == ")")
+        if not level and word in (*either, ","):
+            return False
+        if FIND_ACTIONS.match(word):
+            acted, runs = True, runs or word in ("-exec", "-execdir", "-ok", "-okdir")
+            if word in ("-exec", "-execdir", "-ok", "-okdir"):
+                while at < len(words) and words[at] not in (";", "+"):
+                    at += 1
+        elif not level and not acted and words[at:at + 2] == ["-type", "f"]:
+            files = True
+        elif not level and not acted and word in ("!", "-not"):
+            found, end = tests(at + 1)
+            if found:
+                out = out or all(any(matches(test, path, True) for test in found for path in paths) for paths in ways)
+                at = end
+                continue
+        at += 1
+    return out and (files or not runs)
+
+
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 CODE = re.compile(r"(python|node|ruby|perl|php|deno|bun|osascript|swift|lua|tclsh|pypy|ipython|Rscript)[\d.]*$")
 SILENT = {"echo", "printf", "print", ":", "true", "false", "exit", "return", "sleep", "kill", "wait", "[", "[[", "test", "alias",
@@ -928,6 +1040,11 @@ SEARCH = {"rg", "ag", "ack", "fd", "find", "tree", "du", "tar", "zip", "rsync", 
 RECURSIVE_FLAG = {"grep": "rR", "egrep": "rR", "fgrep": "rR", "ggrep": "rR", "ls": "R", "gls": "R", "cp": "rRa", "scp": "r",
                   "rm": "rR", "chmod": "R", "chown": "R", "diff": "r", "zgrep": "rR", "wc": "", "eza": "TR"}
 PATTERN_FIRST = {"grep", "egrep", "fgrep", "ggrep", "zgrep", "rg", "ag", "ack", "fd", "sed", "gsed", "awk", "gawk", "jq", "yq"}
+GREP_VALUES = {"-A", "-B", "-C", "-m", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--context", "--color"}
+TAKES_VALUE = {**dict.fromkeys(("grep", "egrep", "fgrep", "ggrep", "zgrep"), GREP_VALUES),
+               "rg": {"-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", "-m", "--max-count", "-j", "--sort",
+                      "--sortr", "-d", "--max-depth", "-M", "--max-columns", "-r", "--replace", "--color", "-E", "--context"},
+               "fd": {"-E", "--exclude", "-e", "--extension", "-t", "--type", "-d", "--max-depth", "-j"}}
 IN_CWD = {"rg", "ag", "ack", "fd", "tree", "du", "grep", "egrep", "fgrep", "ggrep", "ls", "gls", "find", "gfind", "tokei",
           "cloc", "scc", "ctags"}
 WRITES_ALL = {"touch", "mkdir", "rm", "rmdir", "chmod", "chown", "truncate", "tee", "unlink", "mv", "shred", "patch"}
@@ -1003,6 +1120,7 @@ class Shell:
 
     def code(self, text, search=None):
         """Code of another language, or a command that can't be split: only written-out paths and URLs are seen."""
+        self.session.left_out = None
         self.session.owner(text)
         text = plain(text)
         mode = "search" if WALKS.search(text) else "use"
@@ -1181,6 +1299,8 @@ class Shell:
 
     def arguments(self, program, args, cwd):
         session = self.session
+        by_name = left_out_by_name(program, args, cwd)
+        session.left_out = by_name
         flags = "".join(a[1:] for a in args if re.fullmatch(r"-[A-Za-z]+", a))
         search = program in SEARCH or any(f in flags for f in RECURSIVE_FLAG.get(program, "")) or "--recursive" in args
         mode, depth, base = "search" if search else "use", None, cwd
@@ -1220,6 +1340,11 @@ class Shell:
             for arg in args:
                 session.owner(plain(arg), True)
 
+        valued, kept = TAKES_VALUE.get(program, ()), []
+        for i, arg in enumerate(args if valued else ()):
+            if arg not in valued and (not i or args[i - 1] not in valued):
+                kept.append(arg)
+        args = kept if valued else args
         if program in PATTERN_FIRST and not {"-e", "-f", "--files", "--regexp", "--file"} & set(args):
             index = next((i for i, a in enumerate(args) if not a.startswith("-")), None)
             if program in ("sed", "gsed") and "-i" in args and index is not None and not args[index]:
@@ -1227,19 +1352,22 @@ class Shell:
             if index is not None:
                 args = args[:index] + args[index + 1:]
         if program in ("find", "gfind"):
+            while args and re.fullmatch(r"-[HLPEXxs]+", args[0]):
+                args = args[1:]
             paths = list(itertools.takewhile(lambda a: not re.match(r"[-(!]", plain(a)), args))
             if "-maxdepth" in args[:-1] and args[args.index("-maxdepth") + 1].isdigit():
                 depth = int(args[args.index("-maxdepth") + 1])
-            for path in paths:
+            for path in paths or ["."] if cwd else paths:
+                start = re.sub("^~(?=/|$)", session.home, plain(path))
+                session.left_out = lambda _, folder, start=start: left_out_by_find(args[len(paths):], start, folder, session.home)
                 self.path(path, "search", depth)
+            session.left_out = None
             run = next((i for i, a in enumerate(args) if a.startswith("-exec") or a.startswith("-ok")), None)
             if run is not None:
                 tail = list(itertools.takewhile(lambda a: a not in (";", "+"), args[run + 1:]))
                 for path in (paths or ["."]) if tail else []:
                     found = path if depth is None else path + "/" + UNKNOWN  # with no depth all below it was judged above
                     self.execute([fill(a, "{}", found) for a in tail], [])
-            if not paths and cwd:
-                self.path(cwd, "search", depth)
             return
 
         words = [a for a in args if a]
