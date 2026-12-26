@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("workers.py")
 NOW = datetime.now(timezone.utc)
@@ -38,16 +40,24 @@ class Case(unittest.TestCase):
         self.home = Path(folder.name)
         self.log("s.jsonl", [entry("user", "hi")])
 
-    def log(self, name, entries):
-        path = self.home / ".claude/projects/p" / name
+    def log(self, name, entries, account=".claude"):
+        path = self.home / account / "projects/p" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(e) + "\n" for e in entries))
 
-    def run_script(self, *args):
+    def program(self, name, body):
+        path = self.home / "bin" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"#!{sys.executable}\n{body}\n")
+        path.chmod(0o755)
+
+    def run_script(self, *args, account=None):
         # never the real `lease`, nor its state
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"}
         for name in ("CLAUDE_CONFIG_DIR", "LEASE_STATE", "LEASE_CONFIG"):
             env.pop(name, None)
+        if account:
+            env["CLAUDE_CONFIG_DIR"] = str(self.home / account)
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], env=env, capture_output=True,
                               text=True, timeout=60, check=True).stdout
 
@@ -218,10 +228,7 @@ def lease(resource="screen", left=1200, session="s", **more):
 
 class Leases(Case):
     def fake(self, body):
-        path = self.home / "bin/lease"
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(f"#!{sys.executable}\n{body}\n")
-        path.chmod(0o755)
+        self.program("lease", body)
 
     def state(self, *leases, requests=(), queue=()):
         self.fake(f"print({json.dumps({'leases': leases, 'requests': requests, 'queue': queue})!r})")
@@ -294,7 +301,7 @@ class Leases(Case):
 
     def test_broken_lease_is_one_line(self):
         for body, said in ((None, "No such file"), ("raise SystemExit('lease: state is broken')", "state is broken"),
-                           ("print('nonsense')", "Expecting value"), ("import time; time.sleep(30)", "timed out")):
+                           ("print('nonsense')", "Expecting value")):
             with self.subTest(said=said):
                 if body:
                     self.fake(body)
@@ -302,6 +309,65 @@ class Leases(Case):
                 self.assertEqual(1, sum(x.startswith("lease ") for x in out.splitlines()), out)
                 self.assertIn(said, out)
                 self.assertIn("time is up", out)
+
+    def test_slow_lease(self):
+        self.fake(f"import time; time.sleep(6); print({json.dumps({'leases': [lease()], 'requests': [], 'queue': []})!r})")
+        self.assertIn("screen, 20 min left", self.run_script("--session", "s"))
+
+    def test_lease_without_an_answer(self):
+        spec = importlib.util.spec_from_file_location("workers", SCRIPT)
+        workers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(workers)
+        with mock.patch.object(workers.subprocess, "run", side_effect=subprocess.TimeoutExpired("lease", 30)):
+            [(line, key)] = workers.leases("s")
+        self.assertIn("! lease status failed", line)
+        self.assertIsNone(key)
+
+
+class Accounts(Case):
+    """Session `w` runs on another config folder than ~/.claude."""
+    def setUp(self):
+        super().setUp()
+        self.log("w.jsonl", [named("a-02"), takes_over("a-01", 50), *reruns(40, 30)], "other")
+
+    def limits(self, used, account="other"):
+        (self.home / account / "statusline-latest.json").write_text(json.dumps(
+            {"rate_limits": {"five_hour": {"used_percentage": used, "resets_at": NOW.timestamp() + 3600}}}))
+
+    def look(self, *args):
+        return self.run_script("--session", "w", *args, account="other")
+
+    def pick(self, body):
+        self.program("claude-account", body)
+
+    def test_logs_of_its_own_account(self):
+        self.log("w/subagents/agent-x.jsonl", [use("Bash")], "other")
+        self.log("w/subagents/agent-y.jsonl", [use("Bash")])
+        out = self.look()
+        self.assertIn("\nx ", out)
+        self.assertNotIn("\ny ", out)
+
+    def test_predecessor_on_the_other_account(self):
+        self.log("old.jsonl", [named("a-01"), entry("user", "hi", 90), *reruns(80)])
+        self.assertNotIn("times:", self.look())
+        self.log("w.jsonl", [named("a-02"), takes_over("a-01", 50), *reruns(40, 30, 20)], "other")
+        self.assertIn("3 times: gh run rerun", self.look())
+
+    def test_account_at_the_limit(self):
+        self.pick("import sys; assert sys.argv[1] == 'pick'; print('private'); print('room: in ' + sys.argv[2])")
+        self.limits(96)
+        self.assertIn(f"account   private, room: in {os.getcwd()}\n", self.look("--usage", "95"))
+        self.assertNotIn("account ", self.look("--usage", "97"))
+
+    def test_account_that_can_not_be_told(self):
+        self.limits(96)
+        self.assertNotIn("account ", self.look("--usage", "95"))  # no such command
+        for body, said in (("import sys; print('no account: used up, wait until 18:40'); sys.exit(75)", "no account: used up, wait until 18:40"),
+                           ("import sys; sys.exit('claude-account: no folder')", "claude-account: no folder"),
+                           ("import sys; sys.exit(2)", "! claude-account pick failed: exit 2")):
+            with self.subTest(said=said):
+                self.pick(body)
+                self.assertIn(f"account   {said}\n", self.look("--usage", "95"))
 
 
 class Help(Case):
