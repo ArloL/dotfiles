@@ -493,7 +493,10 @@ class Start(Case):
         (self.home / ".wt/.git").mkdir()
         path = [*map(str, tools), "bin", "", ".", "/tmp/x", f"{self.home}/bin", "/usr/bin", "/bin", "/usr/bin"]
         kept = {"USER": "u", "LANG": "l", "LC_ALL": "C", "TERM": "t", "SHELL": "/bin/zsh", "SSH_AUTH_SOCK": "/s", "TMPDIR": "/t"}
-        others = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_CHILD_SESSION": "1", "AI_AGENT": "a", "PWD": "/caller",
+        kept.update({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ATTENDED": "0", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS": "0",
+                     "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS": "46cffd61-c0de,1234abcd"})
+        others = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_STARTER_UNKNOWN": "1", "CLAUDE_JOB_DIR": "/jobs/x",
+                  "CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE": "/some/project/file", "CLAUDE_CODE_MESSAGING_TOKEN": "secret-3", "AI_AGENT": "a", "PWD": "/caller",
                   "ANTHROPIC_API_KEY": "secret-1", "SHOP_DATABASE_PASSWORD": "secret-2", "NODE_OPTIONS": "x", "DYLD_INSERT_LIBRARIES": "x"}
         with at(self.mine):
             code, out = self.start(self.mine, **{**others, **kept, "PATH": ":".join(path)})
