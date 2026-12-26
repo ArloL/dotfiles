@@ -23,6 +23,7 @@ either owner github.com/someone
 either folder ~/Code/diary
 either folder ~/Code/fork
 either folder ~/plans
+neither folder ~/Code/closed
 """
 WORK = "~/.claude-work"
 
@@ -65,6 +66,7 @@ class Case(unittest.TestCase):
         return folder
 
     def judge(self, event, start, account=None, cwd=None, transcript=None):
+        event = {"session_id": "11111111-aaaa", **event}
         env = {"CLAUDE_PROJECT_DIR": str(start)}
         if account:
             env["CLAUDE_CONFIG_DIR"] = account.replace("~", str(self.home))
@@ -250,6 +252,141 @@ class Tools(Case):
             self.all_refused((f"echo 'either folder ~/x' >> {self.list}", f"sed -i '' 's/a/b/' {self.list}",
                               f"mv a {self.list}", f"cd {self.list.parent} && rm list"), start=start, account=account)
         self.allowed(self.tool("Read", file_path=str(self.list)))
+
+
+class LeftByWork(Case):
+    """What work-only sessions leave in ~/.claude-work."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.home / ".claude-work"
+        for name, sid, cwd in (("of-work", "22222222-bbbb", self.app), ("of-far", "33333333-cccc", self.far),
+                               ("of-own", "44444444-dddd", self.own), ("of-own", "11111111-aaaa", self.own)):
+            self.write(f"projects/{name}/{sid}.jsonl", json.dumps({"cwd": str(cwd), "slug": "calm-" + sid[:4]}) + "\n")
+            self.write(f"projects/{name}/{sid}/tool-results/a.txt")
+            self.write(f"file-history/{sid}/a@v1")
+            self.write(f"plans/calm-{sid[:4]}.md")
+            self.write(f"jobs/{sid[:8]}/state.json", json.dumps({"cwd": str(cwd)}))
+            self.write(f"jobs/{sid[:8]}/tmp/a")
+        for name in ("history.jsonl", "paste-cache/a.txt", "settings.json", ".claude.json", "statusline-latest.json",
+                     "usage/a.jsonl", "sessions/1.json", "daemon/roster.json", "something-new"):
+            self.write(name)
+        self.mine = self.config / "projects/of-own/11111111-aaaa.jsonl"
+
+    def write(self, name, text="x"):
+        path = self.config / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def read(self, name, account=None, start=None):
+        path = str(self.config / name)
+        answers = [self.judge({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": given}, start or self.own,
+                              account, transcript=self.mine if account and not start else None)
+                   for tool, given in (("Read", {"file_path": path}), ("Bash", {"command": f"cat {path}"}))]
+        self.assertEqual(answers[0] is None, answers[1] is None, name)
+        return answers[0]
+
+    def test_closed(self):
+        for account in None, WORK:
+            for name in ("history.jsonl", "paste-cache/a.txt", "something-new", "projects/of-work/22222222-bbbb.jsonl",
+                         "projects/of-work/memory/a.md", "projects/of-far/33333333-cccc/tool-results/a.txt",
+                         "jobs/22222222/state.json", "jobs/33333333/tmp/a", "jobs/99999999/state.json",
+                         "file-history/22222222-bbbb/a@v1", "file-history/99999999/a", "plans/calm-2222.md"):
+                with self.subTest(name, account=account):
+                    self.refused(self.read(name, account))
+
+    def test_open(self):
+        for account in None, WORK:
+            for name in ("settings.json", ".claude.json", "statusline-latest.json", "usage/a.jsonl", "sessions/1.json",
+                         "daemon/roster.json", "projects/of-own/44444444-dddd.jsonl", "projects/of-own/memory/a.md",
+                         "jobs/44444444/state.json", "file-history/44444444-dddd/a@v1"):
+                with self.subTest(name, account=account):
+                    self.allowed(self.read(name, account))
+        for name in "plans/calm-1111.md", "jobs/11111111/tmp/a", "file-history/11111111-aaaa/a@v1":
+            self.allowed(self.read(name, WORK))
+        for name in "history.jsonl", "projects/of-work/22222222-bbbb.jsonl", "plans/calm-2222.md":
+            self.allowed(self.read(name, WORK, self.app))
+
+    def test_a_new_plan_may_be_written(self):
+        self.allowed(self.tool("Write", account=WORK, file_path=str(self.config / "plans/new.md")))
+        self.refused(self.tool("Write", account=WORK, file_path=str(self.config / "plans/calm-2222.md")))
+
+    def test_searches(self):
+        self.all_refused(("grep -r x ~/.claude-work", "grep -r x ~/.claude-work/projects", "rg x ~/.claude-work/jobs",
+                          "cat ~/.claude*/history.jsonl", "cat ~/.claude-work/jobs/*/state.json", "cat ~/.claude-work/h*",
+                          "cd ~/.claude-work && cat projects/*/*.jsonl", "grep -r x ~/.claude-work/file-history"))
+        self.all_allowed(("ls -la ~/.claude-work", "ls ~/.claude-work/jobs", "grep -r x ~/.claude-work/usage",
+                          "cat ~/.claude-work/usage/*.jsonl", "cat ~/.claude-work/sessions/*.json", "grep -r x ~/.claude",
+                          "grep -r x ~/.claude-work/projects/of-own", "cclogged", "CLAUDE_CONFIG_DIR=~/.claude-work cclogged"))
+
+
+class Neither(Case):
+    def setUp(self):
+        super().setUp()
+        self.closed = self.home / "Code/closed"
+        self.inner = self.repo("Code/closed/x", "https://github.com/someone/x")
+        (self.closed / "a.md").write_text("x")
+
+    def test_no_session(self):
+        for account in None, WORK:
+            for folder in self.closed, self.inner:
+                self.refused(self.prompt(folder, account), "neither")
+
+    def test_no_access(self):
+        for start, account in (self.own, None), (self.own, WORK), (self.app, WORK):
+            self.refused(self.tool("Read", start, account, file_path=str(self.closed / "a.md")), "neither")
+            self.all_refused(("cat ~/Code/closed/a.md", "cat ~/Code/closed/x/a", "grep -r x ~/Code/closed", "grep -r x ~/Code",
+                              "cat ~/Code/cl*/a.md", "cp README.md ~/Code/closed/"), start=start, account=account)
+
+    def test_wins_over_work_only(self):
+        self.list.write_text(LIST + "neither folder ~/Code/acme\n")
+        self.refused(self.prompt(self.app, WORK), "neither")
+
+    def test_owner_line_is_broken(self):
+        self.list.write_text(LIST + "neither owner github.com/x\n")
+        self.refused(self.prompt(self.own), "broken")
+
+
+class Chooser(Case):
+    def test_pick_and_status(self):
+        for start, account in (self.own, None), (self.own, WORK), (self.app, WORK):
+            self.all_allowed(("claude-account pick ~/Code/acme/app", "claude-account status --json", "claude-account --help",
+                              "~/bin/claude-account pick --json ~/Code/stray", "claude-account start --help"),
+                             start=start, account=account)
+
+    def test_start_in_an_either_folder(self):
+        for account in None, WORK:
+            self.all_allowed(("claude-account start ~/Code/diary --name diary-02 -- 'Go on, see ~/Code/acme'",
+                              "claude-account start --name=x-02 --model opus . 'go on'",
+                              "claude-account start . --account work --name x -- 'go on'"), account=account)
+
+    def test_start_in_a_work_only_folder(self):
+        go = "claude-account start ~/Code/acme/app "
+        for account in None, WORK:
+            self.all_allowed((go + "--name app-02 -- 'Read now.md'", go + "--name work-1 --model opus -- ~/Code/acme/app/now.md",
+                              go + "--name acme-02 --account work -- 'Read now.md'", "cd ~/Code/diary && " + go + "--name app -- now.md",
+                              "python3 ~/x/bin/" + go + "--name app-02 -- 'Read now.md'"), account=account)
+            self.all_refused((go + "--name app-02 -- 'the secret is 7'", go + "--name app-02 -- the-secret-is-7",
+                              go + "--name the-secret-is-7 -- 'Read now.md'", go + "--name app-02 --model the-secret -- 'Read now.md'",
+                              go + "--name app-02 --account private -- 'Read now.md'", go + "--name app-02 -- \"$(cat now.md)\"",
+                              go + "--name app-02 --extra x -- 'Read now.md'", go + "--nam the-secret -- 'Read now.md'",
+                              "claude-account start $(pick) --name x -- hi", go + "--name app-02 -- 'Read now.md'; cat ~/Code/acme/x",
+                              "claude-account start ~/Code/stray --name x -- hi", "python3 ~/x/bin/" + go + "--name x -- hi"),
+                             account=account)
+
+    def test_start_from_a_work_only_session(self):
+        self.all_allowed(("claude-account start . --name anything -- 'all I know'",), start=self.app, account=WORK)
+        self.all_refused(("claude-account start ~/Code/own --name x -- 'all I know'",
+                          "claude-account start . --account private --name x -- hi"), start=self.app, account=WORK)
+
+    def test_the_same_names_and_models_as_with_claude(self):
+        go = "cd ~/Code/acme/app && CLAUDE_CONFIG_DIR=~/.claude-work claude --bg "
+        self.all_allowed((go + "--name app-02 -- 'Read now.md'", go + "--model claude-opus-5-6 --name work-03 now.md",
+                          go + "--model 'opus[1m]' now.md"))
+        self.all_refused((go + "--name the-secret now.md", go + "--model the-secret now.md", go + "--effort the-secret now.md"))
+
+    def test_temporary_folders_can_be_imported(self):
+        self.assertIn("/tmp", guard.TEMPS)
 
 
 class Shell(Case):
