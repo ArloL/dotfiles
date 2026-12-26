@@ -176,6 +176,10 @@ class Folders(Case):
         old.write_text(json.dumps({"type": "user", "cwd": str(self.own)}) + "\n")
         self.allowed(self.prompt(self.own, transcript=old))
 
+    def test_compaction_sends_the_conversation_too(self):
+        self.refused(self.judge({"hook_event_name": "PreCompact", "trigger": "manual"}, self.app), "work only")
+        self.allowed(self.judge({"hook_event_name": "PreCompact", "trigger": "auto"}, self.own))
+
     def test_mention_in_a_prompt_reads_the_file(self):
         self.refused(self.prompt(self.own, text="see @~/Code/acme/app/now.md"))
         self.refused(self.prompt(self.own, text='see @"../acme/app/now.md"'))
@@ -334,6 +338,11 @@ class Shell(Case):
         ))
         self.allowed(self.bash("git clone https://github.com/Acme-Corp/x", start=self.app, account=WORK))
 
+    def test_command_injected_by_a_skill(self):
+        for command, answer in ("cat ~/Code/acme/x", self.refused), ("git status", self.allowed):
+            answer(self.judge({"hook_event_name": "PreSkillShellCommand", "tool_name": "Bash",
+                               "tool_input": {"command": command}}, self.own))
+
     def test_way_back(self):
         self.refused(self.bash("ls", cwd=self.app))
         self.allowed(self.bash(f"cd {self.own} && ls", cwd=self.app))
@@ -421,7 +430,7 @@ class Failures(Case):
 
     def test_settings_block_on_failure_and_pick_no_list(self):
         settings = json.loads((SCRIPT.parents[2] / "claude/settings.json").read_text())
-        for event in "UserPromptSubmit", "PreToolUse":
+        for event in "UserPromptSubmit", "PreCompact", "PreToolUse", "PreSkillShellCommand":
             entry, = [e for e in settings["hooks"][event] if "account_guard" in json.dumps(e)]
             hook, = entry["hooks"]
             self.assertNotIn("matcher", entry)
