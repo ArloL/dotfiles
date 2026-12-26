@@ -12,7 +12,8 @@ The list names folders and owners, so it lives outside this public repository:
     neither folder ~/another/folder      no account, for everything below it
     either unnamed                       whatever no line names; without this line no account may open it
     may-read owner github.com/employer from ~/some/repository
-                                         sessions of that folder: this work-only owner's settings and lists, by `gh api` GET
+                                         sessions of that folder: this work-only owner's settings and lists, by `gh api` GET;
+                                         a command that does so may call gh or git for no owner it doesn't write out
 
 The stricter line wins. Only the hook's own command line
 can pick another list (--list FILE). No subprocess: a busy Mac takes seconds to start one.
@@ -469,6 +470,7 @@ class Session:
         places = [{norm(os.path.realpath(p)) for p in [s] + [r.main for r in self.folders.around(os.path.realpath(s))[:1]]} for s in starts]
         self.may_read = [] if self.work else [owner for owner, folder in names.readers if all(
             any(under(p, folder) for p in place) for place in places)]
+        self.settings_read = self.stranger = False  # in this command: a may-read line used; an owner only known at run time
         self.allow(self.start)
         self.origin = starts[0]
 
@@ -566,8 +568,9 @@ class Session:
             self.refuse_work("an owner named here" + bool(self.may_read) * (
                 f" ({', '.join(self.may_read)}: only settings and lists may be read from here, by `gh api` GET)"))
 
-    def reads_settings(self, args):
-        """Whether this `gh` call only reads settings or lists of an owner that a may-read line opens to this session."""
+    def reads_settings(self, args, unknown=False):
+        """Whether this `gh` call only reads settings or lists of an owner that a may-read line opens to this session;
+        unknown: or would, if the owner that is only known at run time were that one."""
         endpoint, method, fields, rest = None, None, False, [plain(a) for a in args]
         if not self.may_read or rest[:1] != ["api"]:
             return False
@@ -597,6 +600,15 @@ class Session:
         path = re.sub(r"^https://api\.github\.com/|^/", "", endpoint).partition("?")[0].casefold().rstrip("/")
         if re.search(r"[%#\\\s]|(^|/)\.{0,2}(/|$)", path):
             return False
+        if unknown:
+            match = re.match(f"(repos|orgs|users|user/memberships/orgs)/{UNKNOWN}(?=/|$)", path)
+            if not match:
+                return False
+            after = path[match.end():]
+            owner = next((o.partition("/")[2] for o in self.may_read if o.startswith("github.com/")), "")
+            # repos/$r/hooks: $r is owner/name, or else repos/$r/contents would pass as a repository of that name
+            name = "/x" if match[1] == "repos" and UNKNOWN not in "".join(after.split("/")[1:2]) else ""
+            path = f"{match[1]}/{owner}{name}{after}"
         return any(host == "github.com" and form.fullmatch(path) for owner in self.may_read for host, _, name in [owner.partition("/")]
                    for form in [re.compile(SETTINGS.replace("OWNER", re.escape(name)), re.X)])
 
@@ -610,6 +622,10 @@ class Session:
             command = given.get("command")
             if isinstance(command, str) and not (not self.work and self.clean_start(command)):
                 Shell(self).run_text(command)
+            if self.settings_read and self.stranger:
+                raise Refused(f"this command reads settings or lists of a work-only owner ({', '.join(self.may_read)}) and also calls gh or git "
+                              "for an owner only known when it runs. Write that owner out, or leave the call out; only settings may be "
+                              "read that way, by `gh api` GET.")
             return
         if name in ("Read", "Write", "Edit", "MultiEdit", "NotebookEdit"):
             mode = "use" if name == "Read" else "write"
@@ -1264,6 +1280,57 @@ def left_out_by_find(words, start, folder, home):
     return out and (files or not runs)
 
 
+def hides_owner(word):
+    """Whether the owner in a repository's name, URL or path is only known at run time."""
+    before, unknown, _ = re.sub(r"^--?[\w-]+=", "", plain(word)).partition(UNKNOWN)
+    before = re.sub(r"^(?:[a-z+]+://[^/]*/|[^/:]+:(?!//)|github\.com/)", "", before, flags=re.I)
+    return bool(unknown) and not re.match(r"[~/]|[\w.-]+/", before)
+
+
+def without_values(args, valued):
+    """The words of a command that are neither an option nor the value of one of these options."""
+    return [a for i, a in enumerate(args) if not a.startswith("-") and (not i or args[i - 1] not in valued)]
+
+
+def git_hides_owner(args, cwd):
+    """Whether this git call goes over the network to an owner only known at run time."""
+    at = 0
+    while at < len(args) and args[at].startswith("-"):
+        at += 2 if args[at] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+    verb, rest, somewhere = "".join(args[at:at + 1]), args[at + 1:], not cwd or any(UNKNOWN in a for a in args[:at])
+    if verb in ("submodule", "archive", "remote"):
+        local = verb == "archive" and not any(a.startswith("--remote") for a in rest) or verb == "remote" and rest[:1] not in (
+            ["add"], ["set-url"], ["update"], ["show"], ["prune"])
+        return not local and (somewhere or any(hides_owner(a) for a in rest))
+    if verb not in ("clone", "fetch", "pull", "push", "ls-remote"):
+        return False
+    place = "".join(without_values(rest, GIT_VALUES)[:1] or [a for a in rest if a.startswith("--repo=")])
+    return hides_owner(place) or somewhere and not re.search("[/:]", place)
+
+
+def gh_hides_owner(args, cwd):
+    """The same for gh, which without a repository in its words takes that of the folder."""
+    if args[:1] != ["api"]:
+        words = [a for i, a in enumerate(args) if args[i - 1] not in ("-q", "--jq", "-T", "--template")]
+        named = args[:1] == ["repo"] and any("/" in a for a in words) or any(re.match("(-R|--repo)", a) or "://" in a for a in words)
+        return any(hides_owner(a) for a in words) or not cwd and not named and args[:1] not in (
+            ["auth"], ["config"], ["extension"], ["status"], ["search"], ["org"], ["gist"], ["--version"])
+    for endpoint in without_values(args[1:], GH_VALUES):
+        parts = re.sub(r"^https://api\.github\.com/|^/", "", plain(endpoint)).partition("?")[0].split("/")
+        if parts[0] == "graphql":
+            hidden = any(UNKNOWN in a for a in args)
+        elif parts[0] in ("repos", "orgs", "users") and len(parts) > 1:
+            hidden = UNKNOWN in parts[1] or not cwd and parts[1] in ("{owner}", ":owner")
+        else:
+            hidden = UNKNOWN in endpoint or parts[0] in ("repositories", "organizations", "teams")
+        if hidden:
+            return True
+    return False
+
+
+GIT_VALUES = {"--depth", "--deepen", "-b", "--branch", "-o", "--origin", "--push-option", "--upload-pack", "--receive-pack", "--exec",
+              "-c", "--config", "-j", "--jobs", "--reference", "--separate-git-dir", "--template", "--shallow-since", "--shallow-exclude",
+              "--refmap", "--server-option", "-s", "--strategy", "-X", "--strategy-option", "--filter"}
 GH_VALUES = {"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache"}
 GH_FLAGS = {"--paginate", "--slurp", "-i", "--include", "--silent"}
 # What a may-read line opens, as GitHub's API names it: settings and lists, never contents, history, issues, alerts, logs or payloads
@@ -1473,6 +1540,7 @@ class Shell:
                 self.path(value)
         if name == "GH_REPO":
             self.session.owner(" ".join(values), True)
+            self.session.stranger |= any(hides_owner(value) for value in values)
         return values
 
     def command(self, command):
@@ -1519,7 +1587,7 @@ class Shell:
             self.execute([w for text, _ in raw for w in self.expand(text)], command.heres, config)
 
     def execute(self, argv, heres, config="same"):
-        cwd = self.cwd
+        cwd, session = self.cwd, self.session
         while argv and os.path.basename(argv[0]) in WRAPPERS:
             wrapper = os.path.basename(argv.pop(0))
             if wrapper in ("lease", "mise", "script"):
@@ -1533,6 +1601,7 @@ class Shell:
                 if wrapper == "env" and ASSIGNMENT.fullmatch(argv[0]):
                     name, value = ASSIGNMENT.fullmatch(argv.pop(0)).groups()
                     config = value if name == "CLAUDE_CONFIG_DIR" else config
+                    session.stranger |= name == "GH_REPO" and hides_owner(value)
                     self.argument(value) if "/" in value else None
                 elif argv[0].startswith("-") and argv[0] != "-":
                     option = argv.pop(0)
@@ -1556,7 +1625,6 @@ class Shell:
         if not argv:
             return
         program, args = os.path.basename(plain(argv[0])), argv[1:]
-        session = self.session
 
         if program in ("cd", "pushd", "chdir"):
             target = next((a for a in args if not a.startswith("-")), "~" if not args else UNKNOWN)
@@ -1575,6 +1643,8 @@ class Shell:
         if program == "eval":
             self.run_text(plain(" ".join(args)))
             return
+        if program == "read" and session.may_read:
+            self.vars.update((name, [UNKNOWN]) for name in args if not name.startswith("-"))
         if program in SILENT:
             return
         if cwd:
@@ -1644,16 +1714,19 @@ class Shell:
             while rest and rest[0].startswith("-"):
                 rest = rest[2 if rest[0] in ("-C", "-c", "--git-dir", "--work-tree") else 1:]
             verb = rest[0] if rest else ""
+            session.stranger |= git_hides_owner(args, cwd)
             if verb in GIT_REMOTE:
                 for arg in args:
                     session.owner(plain(arg), True)
             if session.work and verb and verb not in GIT_READS and base:
                 self.path(base, "write")
         elif program == "gh" and session.reads_settings(args):
+            session.settings_read = True
             return
         elif program in ("gh", "glab", "hub"):
             for arg in args:
                 session.owner(plain(arg), True)
+            session.stranger |= program == "gh" and gh_hides_owner(args, cwd) and not session.reads_settings(args, True)
 
         valued, kept = TAKES_VALUE.get(program, ()), []
         for i, arg in enumerate(args if valued else ()):

@@ -628,6 +628,36 @@ class MayRead(Case):
         self.refused(self.tool("Agent", isolation="remote", prompt="gh api orgs/Acme-Corp"))
         self.refused(self.prompt(self.far))
 
+    def test_what_a_list_may_lead_to(self):
+        """After a call that a may-read line opens, a repository only known at run time may be the work-only owner's."""
+        names = "for r in $(gh api orgs/Acme-Corp/repos --jq '.[].full_name'); do %s; done"
+        self.all_refused([names % then for then in (
+            "gh api repos/$r/contents/.github/workflows", "gh api repos/$r/contents", "gh api repos/$r/commits", "gh api repos/$r/tarball/main",
+            "gh api /repos/$r/contents/$x", "gh api https://api.github.com/repos/$r/readme", "gh api -X DELETE repos/$r/hooks/1", "gh api $r",
+            "gh api repos/$r/teams -f a=b", "gh api graphql -f query=\"$r\"", "gh api 'search/code?q=repo:'$r", "gh api repositories/1/contents",
+            "gh repo clone $r", "gh repo view \"$r\"", "gh pr list --repo $r", "gh issue list -R $r", "gh run list --repo=$r", "GH_REPO=$r gh pr list",
+            "env GH_REPO=$r gh pr list", "GH_REPO=$r gh api 'repos/{owner}/{repo}/contents'", "git clone https://github.com/$r", "git clone git@github.com:$r.git",
+            "git clone --depth 1 \"https://github.com/$r\" x", "git ls-remote https://github.com/$r", "git remote add x https://github.com/$r",
+            "git fetch https://github.com/$r main", "git submodule add https://github.com/$r", "git archive --remote=$r main", "cd $r && git pull",
+            "git -C $r fetch origin", "cd $r && gh pr list", "cd $r && gh api 'repos/{owner}/{repo}/contents'", "git clone https://$r/x", "sh -c \"gh repo clone $r\"")])
+        self.all_refused((
+            "gh api orgs/Acme-Corp/repos --jq '.[].clone_url' | xargs -n1 git clone",
+            "gh api orgs/Acme-Corp/repos --jq '.[].full_name' | xargs -I{} gh api repos/{}/contents",
+            "gh api orgs/Acme-Corp/repos --jq '.[].full_name' | while read -r r; do gh repo clone $r; done",
+            "r=someone/x; gh api orgs/Acme-Corp/repos --jq '.[].full_name' | while read -r r; do gh repo clone $r; done",
+            "get() { gh repo clone $1; }; for r in $(gh api orgs/Acme-Corp/repos --jq '.[].full_name'); do get $r; done"))
+        self.all_allowed([names % then for then in (
+            "gh api repos/$r", "gh api repos/$r/hooks", "gh api \"repos/$r/branches/main/protection\" --jq .url", "gh api repos/$r/actions/permissions/workflow",
+            "gh api https://api.github.com/repos/$r/rulesets --paginate", "gh api repos/someone/$x/contents/a", "gh repo view someone/$x", "gh pr list -R someone/own",
+            "gh pr list --repo someone/$x --jq \"$y\"", "git clone https://github.com/someone/$x", "git clone --branch \"$b\" git@github.com:someone/x $x",
+            "git fetch", "git push -u origin $b", "git -C ~/Code/diary pull", "gh pr list", "gh api user", "gh api 'repos/{owner}/{repo}/pulls'",
+            "gh api rate_limit", "git log $r", "echo $r")])
+        self.all_allowed((
+            "gh api orgs/Acme-Corp/repos --jq '.[]|[.owner.login,.name]|@tsv' | while read -r o r; do gh api repos/$o/$r/rulesets; done",
+            "for o in $(gh api user/orgs --jq '.[].login'); do gh api orgs/$o/teams; gh api users/$o/repos; done; gh api orgs/Acme-Corp",
+            "for r in $(gh api user/repos --jq '.[].full_name'); do gh api repos/$r/contents/a; gh repo clone $r; done"))
+        self.refused(self.bash(names % "gh repo clone $r"), "github.com/acme-corp", "only known when it runs")
+
     def test_line(self):
         for line in ("may-read owner github.com/Acme-Corp", "may-read owner github.com from ~/Code/own", "may-read folder ~/x from ~/Code/own",
                      "may-read owner github.com/Acme-Corp from own", "may-read owner github.com/a/b from ~/Code/own",
