@@ -24,6 +24,7 @@ LIST = """work-only folder ~/firm
 work-only owner github.com/firm
 either owner github.com/me
 either folder ~/mine
+neither folder ~/closed
 """
 STAND_IN = """#!/bin/sh
 { pwd; for a; do printf 'arg:%s\\n' "$a"; done; env | sed 's/^/env:/'; } > "$0.log"
@@ -299,19 +300,15 @@ class Status(Case):
         self.assertNotIn("moved", out)
 
     def test_a_folder_for_neither_account(self):
-        """The guard's class; its line in the list is the guard's matter."""
-        closed = self.home / "closed"
-        closed.mkdir()
+        closed = self.repository("closed/thing", "https://github.com/me/thing.git")
         self.session("work", "closed-direction", closed)
-        judge, of = account.guard.judge, account.guard.Folders.of
-        with mock.patch.object(account.guard, "judge", lambda e, *rest: "closed to both" if e["cwd"] == str(closed) else judge(e, *rest)), \
-                mock.patch.object(account.guard.Folders, "of", lambda f, p: ("neither", p, None) if p == str(closed) else of(f, p)):
-            code, answer = self.pick(closed)
-            self.assertEqual((code, answer["account"], answer["why"]), (2, None, "closed to both"))
-            self.assertEqual(self.run_it("start", closed, "--name", "x", "--account", "work", "--", "x")[0], 2)
-            self.assertFalse(Path(f"{self.claude}.log").exists())
-            self.assertNotIn("closed", self.run_it("status", **self.INSIDE)[1])
-            self.assertIn("closed-direction", self.run_it("status")[1])
+        code, answer = self.pick(closed)
+        self.assertEqual((code, answer["account"]), (2, None))
+        self.assertIn("neither account", answer["why"])
+        self.assertEqual(self.run_it("start", closed, "--name", "x", "--account", "work", "--", "x")[0], 2)
+        self.assertFalse(Path(f"{self.claude}.log").exists())
+        self.assertNotIn("closed", self.run_it("status", **self.INSIDE)[1])
+        self.assertIn("closed-direction", self.run_it("status")[1])
 
     def test_a_session_on_work_sees_the_names(self):
         out = self.run_it("status", CLAUDECODE="1", CLAUDE_CONFIG_DIR=str(self.config["work"]))[1]
@@ -341,8 +338,8 @@ class Start(Case):
         file = self.home / (".claude.json" if on == "private" else ".claude-work/.claude.json")
         file.write_text(json.dumps({"projects": {str(f): {"hasTrustDialogAccepted": True} for f in folders}}))
 
-    def start(self, folder, *args, prompt="do it", **env):
-        code, out, err = self.run_it("start", folder, "--name", "new-01", *args, "--", prompt, **env)
+    def start(self, folder, *args, prompt="do it", name="new-01", **env):
+        code, out, err = self.run_it("start", folder, "--name", name, *args, "--", prompt, **env)
         return code, out + err
 
     def called(self):
@@ -426,11 +423,25 @@ class Start(Case):
         log.write_text(json.dumps({"cwd": str(self.firm)}) + "\n")
         with at(self.mine):  # it went elsewhere, but began in the work-only folder
             self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
-            code, out = self.start(self.firm, prompt=f"Read {self.brief}", **inside)
+            code, out = self.start(self.firm, prompt=f"Read {self.brief}", name="app-01", **inside)
             self.assertEqual(code, 0, out)
         log.write_text(json.dumps({"cwd": str(self.mine)}) + "\n")
         with at(self.mine):  # a session on work that began in a repository for both
             self.assertEqual(self.start(self.mine, **work)[0], 0)
+
+    def test_names_a_session_may_give_in_a_work_only_folder(self):
+        inside = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "prompt": f"Read {self.brief}"}
+        with at(self.mine):
+            for more in ["--model", "opus[1m]"], []:
+                for name in "app-01", "work-2", "session-03", "firm":
+                    code, out = self.start(self.firm, *more, name=name, **inside)
+                    self.assertEqual(code, 0, out)
+            Path(f"{self.claude}.log").unlink()
+            for name, more in ("secret-plan", []), ("app-1234", []), ("work-01", ["--model", "secret"]):
+                code, out = self.start(self.firm, *more, name=name, **inside)
+                self.assertEqual((code, self.called()), (2, None))
+                self.assertIn("a word of the folder's path", out)
+        self.assertEqual(self.start(self.firm, name="as-i-like", prompt="anything")[0], 0)  # the owner in a terminal
 
     def test_a_prompt_the_new_session_would_be_refused(self):
         self.assertEqual((self.start(self.mine, prompt="look at @~/firm/app/now.md")[0], self.called()), (2, None))
