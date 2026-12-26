@@ -188,6 +188,40 @@ class Taking(Case):
         self.assertEqual(self.state()["requests"], [])
 
 
+class Asking(Case):
+    """BUSY names the command that reaches the holder, where that can help."""
+    def asks(self, name, *args):
+        code, out = self.take(name, *args)
+        self.assertEqual(code, 75)
+        return [line.strip() for line in out.splitlines() if "lease ask" in line]
+
+    def test_held_by_another(self):
+        self.take("a", "xcode", "simulator")
+        self.assertEqual(self.asks("b", "xcode"), ['to ask the holder: lease ask xcode --why "..."'])
+        self.assertEqual(self.asks("b", "xcode", "simulator", "screen", "--worker", "one"),
+                         ['to ask the holder: lease ask xcode --worker one --why "..." && lease ask simulator --worker one --why "..."'])
+
+    def test_memory_short_with_a_lease_of_another(self):
+        self.take("a", "--need", "memory=2G")
+        self.time += MINUTE
+        self.free = 3
+        self.assertEqual(self.asks("b", "--need", "memory=4G"), ['to ask the holder: lease ask memory --why "..."'])
+
+    def test_only_what_is_missing(self):
+        self.take("a", "--need", "memory=2G")
+        self.idle = 60
+        self.assertEqual(self.asks("b", "screen", "--need", "memory=2G"), [])
+
+    def test_not_where_nobody_can_be_asked(self):
+        self.idle, self.free = 60, 3
+        self.assertEqual(self.asks("b", "screen", "--need", "memory=4G"), [])
+        self.take("a", "xcode", "--worker", "one")
+        self.assertEqual(self.asks("a", "xcode", "--worker", "one"), [])
+        self.assertEqual(self.asks("a", "xcode", "--worker", "two"), [])  # a session isn't woken by its own request
+        self.queue("b", {"simulator": 1})
+        self.assertEqual(self.asks("c", "simulator"), [])
+
+
 class Alive(Case):
     def test_dead_holder(self):
         self.take("a", "xcode")

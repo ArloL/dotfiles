@@ -366,6 +366,12 @@ def decide(state, me, needs, macos, length, config):
     for reason, wait in outside(needs, leases, state, config):
         why.append(reason)
         waits.append(wait)
+    # a session isn't woken by its own request
+    missing = needs.keys() & {line.partition(":")[0] for line in why} - {x["resource"] for x in mine}
+    asked = {x["resource"] for x in leases if x["resource"] in missing and not same_session(x, me)}
+    if asked:
+        worker = f" --worker {me['worker']}" if me["worker"] else ""
+        why.append("to ask the holder: " + " && ".join(f'lease ask {n}{worker} --why "..."' for n in needs if n in asked))
     if why:
         why.append("estimated wait: " + "; and ".join(waits))
     return why, stale
