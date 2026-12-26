@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Watch all workflows and checks of one commit, given as a commit, a PR (its head now) or a run (its commit). Ends at the first failed or cancelled job, once all are green, when the PR's head moves on, when no run starts, at a rate limit, on failing polls or at the deadline. The first word says which, and what to do follows; only GREEN exits 0. Run it in the background."""
+"""Watch all workflows and checks of one commit, given as a commit, a PR (its head now) or a run (its commit). Ends at the first failed or cancelled job that is not --known, once all are green, when the PR's head moves on, when no run starts, at a rate limit, on failing polls or at the deadline. The first word says which, and what to do follows; only GREEN exits 0. Run it in the background."""
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -10,13 +11,15 @@ import time
 POLL, PACE = 60, 10  # seconds between polls, and at least between any two requests
 NO_RUN = 10 * 60  # seconds in which a first run must have started
 GOOD = {"SUCCESS", "SKIPPED", "NEUTRAL"}
-LOST, AFTER, QUEUED = "never got a runner", "failed for want of that job", "ended before it had a runner"  # causes
+LOST, AFTER = "never got a runner", "perhaps only because of that"  # what a red job may be besides a failure of its own
 # Two nested connections, no third (steps, annotations): that costs 100 points of the hour's 5,000 instead of 1.
 QUERY = """query($owner: String!, $name: String!, $sha: GitObjectID!) { repository(owner: $owner, name: $name) { %s
   object(oid: $sha) { ... on Commit { checkSuites(first: 50) { pageInfo { hasNextPage } nodes { status conclusion
     workflowRun { databaseId workflow { name } }
     checkRuns(first: 100, filterBy: {checkType: LATEST}) { pageInfo { hasNextPage }
-      nodes { databaseId name status conclusion detailsUrl } } } } } } } }"""
+      nodes { id databaseId name status conclusion detailsUrl } } } } } } } }"""
+CAUSES = """query { nodes(ids: %s) { ... on CheckRun { databaseId steps(first: 100) { nodes { conclusion } }
+  annotations(first: 10) { nodes { annotationLevel message } } } } }"""
 
 
 class RateLimit(Exception):
@@ -36,13 +39,14 @@ def names(jobs):
 
 
 class Watch:
-    def __init__(self, repo, sha=None, pr=None, run=None, rerun=0):
-        self.repo, self.pr, self.rerun = repo, pr, rerun
+    def __init__(self, repo, sha=None, pr=None, run=None, rerun=0, known=()):
+        self.repo, self.pr, self.rerun, self.known = repo, pr, rerun, known
         self.source = f"pulls/{pr}" if pr else f"actions/runs/{run}" if run else f"commits/{sha}"
         self.sha, self.state, self.asked = None, None, None
         self.calm = 0  # polls in a row with nothing left to wait for
-        self.runs, self.going, self.bad, self.odd = [], [], [], {}  # as of the last poll
-        self.causes = {}  # why a job is red, by its id
+        self.runs, self.going, self.bad, self.odd = [], [], [], set()  # as of the last poll
+        self.passed, self.spared, self.unmatched = [], {}, ()  # likewise, of what is known; spared by run
+        self.facts = {}  # of each red job, by its id: kind, cause, whether it had steps and one of them failed
         self.reruns, self.before = {}, {}  # by run: how many, and the red jobs from before them
 
     def gh(self, *args):
@@ -78,116 +82,151 @@ class Watch:
         return self.judge(pages[0]["nodes"])
 
     def judge(self, suites):
-        self.runs, self.going, bad, odd, count = [], [], [], {}, 0
+        self.runs, self.going, self.passed, self.spared, bad, odd, count, seen = [], [], [], {}, [], {}, 0, set()
         for s in suites:
             run, jobs = s["workflowRun"], s["checkRuns"]["nodes"]
             ident, name = (run["databaseId"], run["workflow"]["name"]) if run else (None, "another app")
-            # every installed app has a suite, mostly queued for ever and without a check
-            ended = not run or s["status"] == "COMPLETED" and s["conclusion"]
+            where = f"{name}, run {ident}" if run else name
+            ended = s["status"] == "COMPLETED" and s["conclusion"]
             for j in jobs:
-                j.update(run=ident, ended=ended, where=f"{name}, run {ident}" if run else name)
+                j.update(run=ident, ended=ended, where=where)
             red = [j for j in jobs if j["status"] == "COMPLETED" and j["conclusion"] and j["conclusion"] not in GOOD]
             going = [j for j in jobs if j["status"] != "COMPLETED" or not j["conclusion"]]
+            seen |= {j["name"] for j in jobs} | ({name} if run else set())
+            if run and name in self.known and not (ended and s["conclusion"] in GOOD and not red and not going):
+                self.passed.append(where)
+                continue
+            known = [j for j in red if j["name"] in self.known]
+            red = [j for j in red if j not in known]
+            self.passed += [f"{j['name']} ({where})" for j in known]
+            self.spared[ident] = known
             if any(j["databaseId"] in self.before.get(ident, ()) for j in red):  # the rerun doesn't show yet
                 red, going = [], red
-            elif not ended and not going:
+            elif run and not ended and not going:  # an app's suite is mostly queued for ever, without a check
                 going = [{"name": name}]
-            elif run and ended and s["conclusion"] not in GOOD and not red and not going:
-                odd[ident] = (f"RED: {name}, {s['conclusion'].lower()} without a failed job\n"
-                              f"     look: gh run view {ident} --repo {self.repo}")
+            elif ended and s["conclusion"] not in GOOD and not (red or known or going):
+                look = (f"gh run view {ident} --repo {self.repo}" if run else
+                        f"gh api repos/{self.repo}/commits/{self.sha}/check-suites")
+                odd[f"{where}: {s['conclusion'].lower()} without a failed job\n       look: {look}"] = run and name
             self.runs += [name] if run else []
             self.going += going
             bad += red
-            count += len(jobs)
-        self.bad = bad
-        for ident in {j["run"]: 0 for j in bad if j["run"]}:
-            self.explain(ident, [j for j in bad if j["run"] == ident])
-        real = [j for j in bad if self.causes.get(j["databaseId"]) not in (LOST, AFTER)]
+            count += len(jobs) - len(known)
+        self.bad, self.unmatched = bad, [k for k in self.known if k not in seen]
+        self.explain(bad)
+        real = [j for j in bad if self.kind(j) not in (LOST, AFTER)]
         if real:
             return self.red(real)
         for ident in {j["run"]: 0 for j in bad}:
             line = self.no_runner(ident, [j for j in bad if j["run"] == ident])
             if line:
                 return line
-        twice = [line for ident, line in odd.items() if ident in self.odd]  # a run's end can show before its jobs'
-        self.odd = odd
+        twice = [line for line in odd if line in self.odd]  # a run's end can show before its jobs'
+        self.odd = set(odd)
         if twice:
-            return "\n".join(twice)
+            return "RED: " + "\n     ".join(twice) + self.way_past(n for n in odd.values() if n)
         self.calm = 0 if self.going or bad or odd or not self.runs else self.calm + 1
         if self.calm < 2:  # a workflow may start late
             return None
-        return (f"GREEN: {count} jobs on {self.sha} in {', '.join(sorted(set(self.runs)))}"
-                + (f"; merge state {self.state}" if self.pr else ""))
+        state = f"; merge state {self.state}" if self.pr else ""
+        where = f"{count} jobs on {self.sha} in {', '.join(sorted(set(self.runs)))}{state}"
+        return f"KNOWN RED: something was passed over, else green: {where}" if self.passed else f"GREEN: {where}"
 
-    def explain(self, run, bad):
-        """Fills in the causes of a run's red jobs."""
-        if all(j["databaseId"] in self.causes for j in bad):
+    def kind(self, j):
+        return self.facts.get(j["databaseId"], {}).get("kind")
+
+    def explain(self, bad):
+        """Fills in the facts of red jobs, one request for all; one more per run where some got no runner and others are red."""
+        new = [j for j in bad if j["databaseId"] not in self.facts][:100]
+        if not new:
             return
-        details = {d["id"]: d for d in self.rest(f"actions/runs/{run}/jobs?per_page=100")["jobs"]}
-        found, lost = [details[j["databaseId"]] for j in bad], []
-        for d in found:
-            if not d["steps"] and not d["runner_name"]:
-                cause = self.cause(d["id"])
-                if "not acquired by Runner" not in cause:  # cancelled in the queue: real, so the others needn't be asked
-                    self.causes[d["id"]] = f"{QUEUED}: {cause}"
-                    break
-                self.causes[d["id"]] = LOST
-                lost.append(d)
-        for d in found:
-            # `needs` creates a job only once those before it have ended: one that sums them up has no failure of its own
-            after = any(d["created_at"] >= x["completed_at"] for x in lost)
-            self.causes.setdefault(d["id"], AFTER if after else "")
+        query, facts, runs = CAUSES % json.dumps([j["id"] for j in new]), {}, {}
+        for found in json.loads(self.gh("api", "graphql", "-f", "query=" + query))["data"]["nodes"]:
+            steps = [x["conclusion"] for x in (found["steps"] or {}).get("nodes") or []]
+            # notices, as of scarce runners, stand on green jobs too
+            said = [a["message"] for a in found["annotations"]["nodes"] if a["annotationLevel"] == "FAILURE"]
+            cause = " ".join(" | ".join(said).split())
+            facts[found["databaseId"]] = {"kind": LOST if not steps and "not acquired by Runner" in cause else None,
+                                          "cause": cause if len(cause) <= 200 else cause[:199] + "…",
+                                          "steps": bool(steps), "failed": "FAILURE" in steps}
+        for j in bad:
+            runs.setdefault(j["run"], []).append((j["databaseId"], facts.get(j["databaseId"]) or self.facts[j["databaseId"]]))
+        for run, jobs in runs.items():
+            lost, others = ([(i, f) for i, f in jobs if (f["kind"] == LOST) == want] for want in (True, False))
+            if lost and any(i in facts for i, _ in others):
+                times = {d["id"]: d for d in self.rest(f"actions/runs/{run}/jobs?per_page=100")["jobs"]}
+                for i, f in others:
+                    # `needs` creates a job only once those before it have ended, but GitHub tells no job's `needs`
+                    if i in times and any(times[i]["created_at"] >= times[x]["completed_at"] for x, _ in lost if x in times):
+                        f["kind"] = AFTER
+        self.facts.update(facts)
 
     def no_runner(self, run, bad):
         """Reruns if asked to, else the line to end with."""
-        lost, after = ([j for j in bad if self.causes[j["databaseId"]] == c] for c in (LOST, AFTER))
+        lost, after = ([j for j in bad if self.kind(j) == k] for k in (LOST, AFTER))
         ended, count = bad[0]["ended"], self.reruns.get(run, 0)
-        if count < self.rerun:
+        # --failed takes every failed job of the run, --job one and those that need it
+        known = self.spared.get(run)
+        alone = known and len(lost) == 1
+        which = ["--job", str(lost[0]["databaseId"])] if alone else [str(run)]
+        command = ["run", "rerun", *which, "--repo", self.repo, *([] if alone else ["--failed"])]
+        also = f"; {names(after)} failed later, {AFTER}" if after else ""
+        if count < self.rerun and (alone or not known):
             if ended:  # GitHub refuses it before
                 self.reruns[run] = count + 1
                 self.before.setdefault(run, set()).update(j["databaseId"] for j in bad)
                 try:
-                    self.gh("run", "rerun", str(run), "--repo", self.repo, "--failed")
+                    self.gh(*command)
                 except Refused as e:
-                    return f"RERUN REFUSED: run {run}, where {names(lost)} got no runner: {e}"
-                print(f"{time.strftime('%H:%M')} {names(lost)} got no runner, run {run}: rerun {count + 1} of {self.rerun}",
+                    return f"RERUN REFUSED: run {run}, where {names(lost)} got no runner{also}: {e}"
+                print(f"{time.strftime('%H:%M')} {names(lost)} got no runner, run {run}: rerun {count + 1} of {self.rerun}{also}",
                       flush=True)
             return None
-        return (f"NO RUNNER: {names(lost)} ({lost[0]['where']}) never started"
-                + (f", after {count} reruns" if count else "") + ": GitHub's shortage, not the code"
-                + (f"\n     failed only after that: {names(after)}" if after else "")
-                + (f"\n     still going: {names(self.going)}" if self.going else "")
-                + f"\n     {'now' if ended else 'once the run has ended'}: gh run rerun {run} --repo {self.repo} --failed")
+        lines = [f"NO RUNNER: {names(lost)} ({lost[0]['where']}) never started"
+                 + (f", after {count} reruns" if count else "") + ": GitHub's shortage, not the code"]
+        for j in after[:5]:
+            lines += [f"failed later, {AFTER}: {j['name']}", *self.log(j, "failed")]
+        lines += [f"still going: {names(self.going)}"] if self.going else []
+        lines.append(f"{'now' if ended else 'once the run has ended'}: gh {' '.join(command)}"
+                     + (f" (would rerun {names(known)} too)" if known and not alone else ""))
+        return "\n     ".join(lines) + self.way_past(j["name"] for j in lost + after)
 
-    def cause(self, job):
-        return " | ".join(a["message"].strip() for a in self.rest(f"check-runs/{job}/annotations"))[:300]
+    def log(self, j, sign="steps"):
+        if not self.facts.get(j["databaseId"], {}).get(sign):
+            return []
+        # `gh run view --log` refuses until the whole run has ended
+        return [f"  log: gh run view --repo {self.repo} --job {j['databaseId']} --log" if j["ended"] else
+                f"  log: gh api --allow-escape-sequences repos/{self.repo}/actions/jobs/{j['databaseId']}/logs"]
+
+    def way_past(self, found):
+        known = [k for k in self.known if k not in self.unmatched]
+        flags = " ".join(f"--known {shlex.quote(n)}" for n in dict.fromkeys([*known, *found]))
+        return f"\n     to go on past it: add {flags}" if flags else ""
 
     def red(self, bad):
-        first, lines = bad[0]["databaseId"], []
-        if bad[0]["run"] and bad[0]["conclusion"] != "FAILURE" and not self.causes[first]:
-            self.causes[first] = self.cause(first)
+        lines = []
         for j in bad[:5]:
-            ident, cause = j["databaseId"], self.causes.get(j["databaseId"])
+            cause = self.facts.get(j["databaseId"], {}).get("cause")
             lines.append(f"{j['name']} ({j['where']}): {j['conclusion'].lower()}{', ' + cause if cause else ''}")
-            if not j["run"]:
-                lines.append(f"  {j['detailsUrl']}")
-            elif not (cause or "").startswith(QUEUED):
-                # `gh run view --log` refuses until the whole run has ended
-                lines.append(f"  log: gh run view --repo {self.repo} --job {ident} --log" if j["ended"] else
-                             f"  log: gh api --allow-escape-sequences repos/{self.repo}/actions/jobs/{ident}/logs")
+            lines += self.log(j) or [f"  no log: {j['detailsUrl']}"]
         if len(bad) > 5:
-            lines.append(f"and {len(bad) - 5} more")
-        lost = [j for j in self.bad if self.causes.get(j["databaseId"]) == LOST]
+            lines.append(f"and {len(bad) - 5} more: {names(bad[5:])}")
+        lost = [j for j in self.bad if self.kind(j) == LOST]
         if lost:
             lines.append(f"{LOST}: {names(lost)}")
         if self.going:
             lines.append(f"still going: {names(self.going)}")
-        return "RED: " + "\n     ".join([*lines, f"commit {self.sha}"])
+        return "RED: " + "\n     ".join([*lines, f"commit {self.sha}"]) + self.way_past(j["name"] for j in bad)
+
+    def notes(self):
+        """What --known did, for the end of any line."""
+        out = f"\n     passed over: {', '.join(self.passed)}" if self.passed else ""
+        return out + "".join(f"\n     --known {shlex.quote(k)} matched no job or workflow, a typo?" for k in self.unmatched)
 
 
 def follow(watch, deadline):
     start, failed, why = time.monotonic(), 0, ""
-    def known():
+    def doubt():
         return (f"{watch.sha or watch.source} is not known to be green"
                 + (f"; seen red: {names(watch.bad)}" if watch.bad else ""))
 
@@ -199,14 +238,14 @@ def follow(watch, deadline):
                 return line
             failed = 0
         except RateLimit as e:
-            return f"RATE LIMIT: {e}\n     {known()}; start again after the reset"
+            return f"RATE LIMIT: {e}\n     {doubt()}; start again after the reset"
         except FAILED as e:
             failed, watch.calm, why = failed + 1, 0, f"{type(e).__name__}: {e}"
             if failed >= 5:
-                return f"POLLS FAIL: {failed} in a row, the last with {why}\n     {known()}"
+                return f"POLLS FAIL: {failed} in a row, the last with {why}\n     {doubt()}"
         gone = time.monotonic() - start
         if not failed and not watch.runs and gone >= NO_RUN:
-            return (f"NO RUN: no workflow has started for {watch.sha} in {gone / 60:.0f} min"
+            return (f"NO RUN: no workflow{' but a known one' if watch.passed else ''} has started for {watch.sha} in {gone / 60:.0f} min"
                     + (f"; merge state {watch.state}, a conflict keeps them from starting" if watch.state == "DIRTY" else ""))
         if gone >= deadline:
             return (f"TIME IS UP: {deadline / 60:.0f} min, {watch.sha or watch.source} is not green; "
@@ -223,14 +262,16 @@ def main(argv=None):
     what.add_argument("--pr", type=int)
     what.add_argument("--run", type=int, help="watches all runs of its commit")
     p.add_argument("--rerun", type=int, default=0, metavar="TIMES", help="rerun each run at most so often where only runners were missing")
+    p.add_argument("--known", action="append", default=[], metavar="NAME", help="a red job to pass over, or a workflow to leave out; exact, repeatable")
     p.add_argument("--deadline", type=float, default=120, help="minutes to wait at most")
     a = p.parse_args(argv)
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
         p.error("--repo is owner/name")
     if a.commit and not re.fullmatch("[0-9a-f]{7,40}", a.commit):
         p.error("--commit is a SHA: a branch would move on unseen")
-    line = follow(Watch(a.repo, a.commit, a.pr, a.run, a.rerun), a.deadline * 60)
-    print(line, flush=True)
+    watch = Watch(a.repo, a.commit, a.pr, a.run, a.rerun, a.known)
+    line = follow(watch, a.deadline * 60)
+    print(line + watch.notes(), flush=True)
     return 0 if line.startswith("GREEN") else 1
 
 
