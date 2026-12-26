@@ -1,0 +1,221 @@
+#!/usr/bin/python3 -I
+"""Which Claude account a session for a folder runs on, and how much of both is left.
+
+Of the accounts that account_guard.py lets into the folder and that have at least 20 % of their five hours left, the one
+with most week left per hour to its reset. Exit codes: 0 done, 75 no room now, 2 refused, not known or error."""
+import argparse
+import contextlib
+import glob
+import gzip
+import importlib.util
+import json
+import os
+import pwd
+import re
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+_spec = importlib.util.spec_from_file_location("account_guard", Path(__file__).resolve().parent.parent / "config/claude/account_guard.py")
+guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(guard)
+
+HOME = pwd.getpwuid(os.getuid()).pw_dir  # as the guard: $HOME can be changed
+ACCOUNTS = {"private": ".claude", "work": ".claude-work"}
+TEMPS = ["/tmp", "/var/tmp", "/var/folders"]  # as in the guard's main
+ENOUGH_H5 = 20  # percent left that a session needs to start
+SPENT_D7 = 5  # percent left at which a direction moves to the other account
+EARLY_RESET_DROP = 10  # as cclogged: a week this many points lower in a later 5h window was reset early
+HOUR = 3600
+WEEK = 7 * 24 * HOUR
+NO_ROOM = 75  # EX_TEMPFAIL, as lease
+# Say that a session starts this one, not a person. They stay, as Claude Code may be more careful because of them.
+STARTER = re.compile(r"CLAUDE_CODE_(CHILD_SESSION|SESSION_ATTENDED|LAUNCHED_BY_SESSION_IDS|STARTER_\w+)")
+# The starting session's own, and keys or addresses that would replace the account's login
+OWN = re.compile(r"CLAUDE|ANTHROPIC_|AI_AGENT$|PLANNOTATOR_")
+now = time.time
+
+
+class Error(Exception):
+    pass
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clock(t):
+    there, here = datetime.fromtimestamp(t), datetime.fromtimestamp(now())
+    return there.strftime("%H:%M" if there.date() == here.date() else "%a %d %b %H:%M")
+
+
+def span(s):
+    minutes = max(round(s / 60), 0)
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min" if minutes < 48 * 60 else f"{minutes // 1440} days"
+
+
+def tilde(path):
+    return "~" + path[len(HOME):] if guard.under(path, HOME) else path
+
+
+def config_dir(account):
+    return os.path.join(HOME, ACCOUNTS[account])
+
+
+def list_path():
+    return HOME + "/.local/share/claude-accounts/list"
+
+
+# --- usage, from cclogged's logs -----------------------------------------------------------
+
+def readings(account):
+    """This week's, oldest first."""
+    found = []
+    logs = [p for p in glob.glob(glob.escape(config_dir(account)) + "/usage/*.jsonl*") if p.endswith((".jsonl", ".jsonl.gz"))]
+    for path in sorted(logs)[-9:]:
+        with (gzip.open if path.endswith(".gz") else open)(path, "rt", errors="replace") as log:
+            for line in log:
+                if '"pct"' in line:
+                    with contextlib.suppress(ValueError, KeyError, TypeError):
+                        r = json.loads(line)
+                        if r["kind"] == "pct":
+                            at = datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+                            found.append({**r, "at": at, "h5_resets": r.get("h5_resets") or 0})
+    return sorted(found, key=lambda r: r["at"])
+
+
+def usage(account):
+    """Percent left and the resets, or None without a reading. Idle sessions repeat old, lower values: the highest counts."""
+    found = readings(account)
+    weeks = [r for r in found if r.get("d7") is not None and r.get("d7_resets")]
+    if not weeks:
+        return None
+    d7_resets, d7, newest, since = max(r["d7_resets"] for r in weeks), 0, 0, 0
+    for r in weeks:
+        if r["d7_resets"] != d7_resets:
+            continue
+        if r["h5_resets"] > newest > 0 and d7 - r["d7"] >= EARLY_RESET_DROP:
+            d7, since = r["d7"], r["h5_resets"]
+        elif r["h5_resets"] >= since:
+            d7 = max(d7, r["d7"])
+        newest = max(newest, r["h5_resets"])
+    h5_resets = max(r["h5_resets"] for r in found)
+    h5 = max((r.get("h5") or 0 for r in found if r["h5_resets"] == h5_resets), default=0)
+    if h5_resets <= now():  # the next window opens with the next message
+        h5, h5_resets = 0, None
+    if d7_resets <= now():
+        d7, d7_resets = 0, d7_resets + WEEK * ((now() - d7_resets) // WEEK + 1)
+    return {"h5_left": 100 - h5, "h5_resets": h5_resets, "d7_left": 100 - d7, "d7_resets": int(d7_resets),
+            "d7_left_per_hour": round((100 - d7) * HOUR / (d7_resets - now()), 2), "read": iso(found[-1]["at"]),
+            "read_seconds_ago": round(now() - found[-1]["at"])}
+
+
+def room_from(u):
+    """None if there is room now, else when there will be."""
+    waits = [u["h5_resets"]] if u["h5_left"] < ENOUGH_H5 else []
+    waits += [u["d7_resets"]] if u["d7_left"] <= SPENT_D7 else []
+    return max(waits, default=None)
+
+
+# --- pick ----------------------------------------------------------------------------------
+
+def judge(event, env):
+    return guard.judge(event, env, list_path(), HOME, TEMPS)
+
+
+def environment(account):
+    return {} if account == "private" else {"CLAUDE_CONFIG_DIR": config_dir(account)}
+
+
+def refusal(account, folder, prompt=""):
+    """What the guard will say to a session of this account in this folder."""
+    return judge({"hook_event_name": "UserPromptSubmit", "cwd": folder, "prompt": prompt}, environment(account))
+
+
+def choose(folder, wanted=None):
+    accounts = {}
+    for name in ACCOUNTS:
+        refused = refusal(name, folder)
+        accounts[name] = {"allowed": not refused, "refused": refused, "usage": usage(name)}
+    answer = {"folder": folder, "account": None, "why": None, "wait_for": None, "wait_until": None, "accounts": accounts}
+    allowed = [name for name in ACCOUNTS if accounts[name]["allowed"]]
+    if wanted and wanted not in allowed or not allowed:
+        return {**answer, "why": accounts[wanted or "private"]["refused"]}
+    known = {name: accounts[name]["usage"] for name in allowed if accounts[name]["usage"]}
+    unknown = [name for name in allowed if name not in known]
+    missing = f"; no reading for {unknown[0]}" if unknown else ""
+    if wanted:
+        return {**answer, "account": wanted, "why": f"asked for; {describe(known[wanted]) if wanted in known else 'no reading'}"}
+    if not known:
+        return {**answer, "why": f"no reading of the usage of {' or '.join(unknown)} yet, so no choice; name one with --account"}
+    waits = {name: room_from(u) for name, u in known.items()}
+    roomy = [name for name in known if waits[name] is None]
+    if not roomy:
+        first = min(waits, key=waits.get)
+        return {**answer, "wait_for": first, "wait_until": waits[first],
+                "why": f"wait until {clock(waits[first])} for {first}: {describe(known[first])}{missing}"}
+    best = max(roomy, key=lambda name: known[name]["d7_left_per_hour"])
+    others = "".join(f"; {name}: {describe(known[name])}" for name in known if name != best)
+    only = "the only one allowed; " if len(allowed) == 1 else ""
+    return {**answer, "account": best, "why": f"{only}{describe(known[best])}{others}{missing}"}
+
+
+def describe(u):
+    return f"{u['h5_left']:g} % of 5 h and {u['d7_left']:g} % of the week left, {u['d7_left_per_hour']} % per hour to its reset"
+
+
+def existing(folder):
+    folder = os.path.realpath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        raise Error(f"{folder} is no folder")
+    return folder
+
+
+def tell(answer):
+    """The answer in text. The exit code."""
+    print(f"{answer['account']}\n{answer['why']}" if answer["account"] else f"no account: {answer['why']}")
+    return code(answer)
+
+
+def code(answer):
+    return 0 if answer["account"] else NO_ROOM if answer["wait_for"] else 2
+
+
+def pick(a):
+    answer = choose(existing(a.folder), a.account)
+    if not a.json:
+        return tell(answer)
+    print(json.dumps(answer, indent=2, ensure_ascii=False))
+    return code(answer)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="claude-account", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = p.add_subparsers(dest="command", required=True)
+
+    def command(function, text, *options):
+        c = commands.add_parser(function.__name__, help=text, description=text)
+        c.set_defaults(function=function)
+        for names, more in options:
+            c.add_argument(*names, **more)
+
+    folder = ["folder"], {"metavar": "DIR"}
+    account = ["--account"], {"choices": list(ACCOUNTS), "help": "this one, if it is allowed, whatever is left of it"}
+    as_json = ["--json"], {"action": "store_true"}
+    command(pick, "the account for a session in DIR, and why", folder, account, as_json)
+    a = p.parse_args()
+    try:
+        return a.function(a)
+    except Error as e:
+        print(f"claude-account: {e}", file=sys.stderr)
+    except Exception as e:  # python's own exit code, 1, would say nothing
+        print(f"claude-account: {type(e).__name__}: {e}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
