@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """Which Claude account a session for a folder runs on, and how much of both is left.
 
-Of the accounts that account_guard.py lets into the folder and that have at least 20 % of their five hours left, the one
-with most week left per hour to its reset. Exit codes: 0 done, 75 no room now, 2 refused, not known or error."""
+Of the accounts that account_guard.py lets into the folder: with at least 20 % of the five hours and more than 5 % of the
+week left, the one with most week left per hour to its reset; else the one with most of its five hours left, until 99 % of
+a window are used. Exit codes: 0 done, 75 wait for a reset, 2 refused, not known or error."""
 import argparse
 import contextlib
 import glob
@@ -27,8 +28,9 @@ _spec.loader.exec_module(guard)
 HOME = pwd.getpwuid(os.getuid()).pw_dir  # as the guard: $HOME can be changed
 ACCOUNTS = {"private": ".claude", "work": ".claude-work"}
 TEMPS = ["/tmp", "/var/tmp", "/var/folders"]  # as in the guard's main
-ENOUGH_H5 = 20  # percent left that a session needs to start
-SPENT_D7 = 5  # percent left at which a direction moves to the other account
+ENOUGH_H5 = 20  # percent left; with less, or a week as low as LOW_D7, an account is second choice
+LOW_D7 = 5
+USED_UP = 1  # percent left of either window at which nothing starts
 EARLY_RESET_DROP = 10  # as cclogged: a week this many points lower in a later 5h window was reset early
 HOUR = 3600
 WEEK = 7 * 24 * HOUR
@@ -114,11 +116,9 @@ def usage(account):
             "read_seconds_ago": round(now() - found[-1]["at"])}
 
 
-def room_from(u):
-    """None if there is room now, else when there will be."""
-    waits = [u["h5_resets"]] if u["h5_left"] < ENOUGH_H5 else []
-    waits += [u["d7_resets"]] if u["d7_left"] <= SPENT_D7 else []
-    return max(waits, default=None)
+def usable_from(u):
+    """None if now, else when the windows that are used up have been reset."""
+    return max((u[w + "_resets"] for w in ("h5", "d7") if u[w + "_left"] <= USED_UP), default=None)
 
 
 # --- pick ----------------------------------------------------------------------------------
@@ -143,7 +143,7 @@ def choose(folder, wanted=None):
     for name in ACCOUNTS:
         refused = refusal(name, folder)
         accounts[name] = {"allowed": not refused, "refused": refused, "usage": usage(name)}
-    answer = {"folder": folder, "account": None, "why": None, "wait_for": None, "wait_until": None, "accounts": accounts}
+    answer = {"folder": folder, "account": None, "case": None, "why": None, "wait_for": None, "wait_until": None, "accounts": accounts}
     allowed = [name for name in ACCOUNTS if accounts[name]["allowed"]]
     if wanted and wanted not in allowed or not allowed:
         return {**answer, "why": accounts[wanted or "private"]["refused"]}
@@ -151,23 +151,30 @@ def choose(folder, wanted=None):
     unknown = [name for name in allowed if name not in known]
     missing = f"; no reading for {unknown[0]}" if unknown else ""
     if wanted:
-        return {**answer, "account": wanted, "why": f"asked for; {describe(known[wanted]) if wanted in known else 'no reading'}"}
+        return {**answer, "account": wanted, "case": "asked", "why": f"asked for; {describe(known[wanted]) if wanted in known else 'no reading'}"}
     if not known:
         return {**answer, "why": f"no reading of the usage of {' or '.join(unknown)} yet, so no choice; name one with --account"}
-    waits = {name: room_from(u) for name, u in known.items()}
-    roomy = [name for name in known if waits[name] is None]
-    if not roomy:
+    waits = {name: usable_from(u) for name, u in known.items()}
+    usable = [name for name in known if waits[name] is None]
+    if not usable:
         first = min(waits, key=waits.get)
-        return {**answer, "wait_for": first, "wait_until": waits[first],
-                "why": f"wait until {clock(waits[first])} for {first}: {describe(known[first])}{missing}"}
-    best = max(roomy, key=lambda name: known[name]["d7_left_per_hour"])
+        return {**answer, "case": "wait", "wait_for": first, "wait_until": waits[first],
+                "why": f"used up, wait until {clock(waits[first])} for {first}: {describe(known[first])}{missing}"}
+    roomy = [name for name in usable if known[name]["h5_left"] >= ENOUGH_H5 and known[name]["d7_left"] > LOW_D7]
+    if roomy:
+        case, text, best = "room", "room, most week left per hour", max(roomy, key=lambda name: known[name]["d7_left_per_hour"])
+    else:
+        case, text, best = "rest", "little left, most of the 5 h", max(usable, key=lambda name: known[name]["h5_left"])
+    if len(usable if case == "rest" else roomy) == 1:
+        text = "room" if roomy else "little left"
+        text += ", the only one allowed" if len(allowed) == 1 else ", the only one"
     others = "".join(f"; {name}: {describe(known[name])}" for name in known if name != best)
-    only = "the only one allowed; " if len(allowed) == 1 else ""
-    return {**answer, "account": best, "why": f"{only}{describe(known[best])}{others}{missing}"}
+    return {**answer, "account": best, "case": case, "why": f"{text}: {describe(known[best])}{others}{missing}"}
 
 
 def describe(u):
-    return f"{u['h5_left']:g} % of 5 h and {u['d7_left']:g} % of the week left, {u['d7_left_per_hour']} % per hour to its reset"
+    old = f", read {span(u['read_seconds_ago'])} ago" if u["read_seconds_ago"] > HOUR else ""
+    return f"{u['h5_left']:g} % of 5 h and {u['d7_left']:g} % of the week left, {u['d7_left_per_hour']} % per hour to its reset{old}"
 
 
 def existing(folder):
@@ -276,11 +283,11 @@ def running(account):
 
 
 def hidden(account, session, folders):
-    """From private a work-only session is only a "work session"; also one on work whose folder has no class."""
+    """From private a work-only session is only a "work session"; also one on work in a folder not open to private."""
     job = load(os.path.join(config_dir(account), "jobs", str(session.get("jobId")), "state.json"))
     places = [p for p in (session.get("cwd"), job.get("cwd"), job.get("linkScanPath")) if p]
     kinds = {folders.of(p)[0] for p in places} if folders and places else {"work"}
-    return "work" in kinds or account == "work" and "unnamed" in kinds
+    return "work" in kinds or account == "work" and not kinds <= {"either", "ordinary"}
 
 
 def sessions():
