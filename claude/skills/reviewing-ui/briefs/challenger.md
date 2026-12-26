@@ -15,6 +15,6 @@ Take the newcomers' counts as given. For each finding:
 2. Open the picture and the code. Does the app do this? Reproduce it if running the app would settle it.
 3. Search the app's docs. Is it deliberate or known?
 4. Would the fix work, and break nothing else the docs promise?
-5. Are the four ratings right? The scale: <the table under *Ratings* in SKILL.md>
+5. Are the three ratings right? The scale: <the table under *Ratings* in SKILL.md>
 
 Write to <output file>, per finding: **stands**, **correct it** (what exactly) or **falls**, and the evidence: `file:line`, passage or what you saw. "I doubt it" is no evidence. Change nothing else, stop whatever you start, and start no agents.
