@@ -1,6 +1,7 @@
 """Claude Code hook: keeps "work only" repositories away from every session not started for one.
 
-Runs at UserPromptSubmit and PreToolUse; exit code 2 refuses and stderr says why.
+Runs at UserPromptSubmit and PreToolUse, and where those don't fire: PreCompact (/compact of a
+resumed session) and PreSkillShellCommand (commands a skill injects). Exit code 2 refuses and stderr says why.
 The list names folders and owners, so it lives outside this public repository:
 
     work-only folder ~/some/folder       everything below it
@@ -1100,7 +1101,7 @@ def judge(event, env, list_path, home, temps):
     """None if the event may go on, else why not."""
     try:
         session = Session(event, env, List(list_path, home), home, temps)
-        if event.get("hook_event_name") == "PreToolUse":
+        if event.get("hook_event_name") in ("PreToolUse", "PreSkillShellCommand"):
             session.tool(event.get("tool_name") or "", event.get("tool_input") or {})
             if event.get("tool_name") != "Bash":
                 session.allow_cwd()
