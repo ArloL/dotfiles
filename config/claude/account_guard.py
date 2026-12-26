@@ -10,8 +10,11 @@ The list names folders and owners, so it lives outside this public repository:
     either folder ~/some/repository      also what lies below it, if it has no remote
     either clones ~/some/folder          the repositories below it whose remotes are all on github.com
     neither folder ~/another/folder      no account, for everything below it
+    either unnamed                       whatever no line names; without this line no account may open it
+    may-read owner github.com/employer from ~/some/repository
+                                         sessions of that folder: this work-only owner's settings and lists, by `gh api` GET
 
-Whatever isn't named may be opened by no account. Only the hook's own command line
+The stricter line wins. Only the hook's own command line
 can pick another list (--list FILE). No subprocess: a busy Mac takes seconds to start one.
 """
 
@@ -98,6 +101,7 @@ class List:
     def __init__(self, path, home):
         self.path, self.spelled = path, {}
         self.folders, self.owners = {"neither": [], "work-only": [], "either": [], "clones": []}, {"work-only": [], "either": []}
+        self.unnamed_open, self.readers = False, []
         try:
             with open(path, encoding="utf-8") as file:
                 lines = file.read().splitlines()
@@ -106,6 +110,13 @@ class List:
         for number, line in enumerate(lines, 1):
             line = line.strip()
             if not line or line.startswith("#"):
+                continue
+            if re.fullmatch(r"either\s+unnamed", line):
+                self.unnamed_open = True
+                continue
+            match = re.fullmatch(r"may-read\s+owner\s+([\w-]+(?:\.[\w-]+)+/[\w.-]+)\s+from\s+(~?/.*)", line)
+            if match:
+                self.readers.append((match[1].casefold(), norm(os.path.realpath(re.sub("^~(?=/|$)", home, match[2])))))
                 continue
             match = re.fullmatch(r"(neither|work-only|either)\s+(folder|owner)\s+(\S.*)|either\s+(clones)\s+(\S.*)", line)
             value = match and (match[3] or match[5])
@@ -117,6 +128,10 @@ class List:
                 self.owners[match[1]].append(value.casefold())
             else:
                 raise Refused(f"line {number} of the list {path} is broken. Tell the user; until it is mended nothing runs.")
+        for owner, _ in self.readers:
+            if not self.owner("work-only", owner):
+                raise Refused(f"a may-read line of the list {path} is broken: {owner} is not a work-only owner. Tell the user; until it is "
+                              "mended nothing runs.")
         if not self.folders["work-only"] and not self.owners["work-only"]:
             raise Refused(f"the list {path} names nothing work-only. Tell the user; until it is back nothing runs.")
         names = [re.escape(owner.partition("/")[2] or owner) for owner in self.owners["work-only"]]
@@ -159,13 +174,15 @@ def remote_key(url):
 
 class Repository:
     def __init__(self, folder, gitdir):
-        self.folder = folder
+        self.folder, self.gitdir = folder, gitdir
         common = read(os.path.join(gitdir, "commondir"), 4096).strip()
         common = os.path.normpath(os.path.join(gitdir, common)) if common else gitdir
         self.main = os.path.dirname(common) if os.path.basename(common) == ".git" else folder
         self.remotes = []
         section = ""
-        for line in (read(os.path.join(common, "config")) + "\n" + read(os.path.join(gitdir, "config.worktree"))).splitlines():
+        self.known = os.path.isfile(os.path.join(common, "config"))
+        self.config = read(os.path.join(common, "config")) + "\n" + read(os.path.join(gitdir, "config.worktree"))
+        for line in self.config.splitlines():
             line = line.strip()
             if line.startswith("["):
                 section = line.lower()
@@ -185,6 +202,7 @@ class Folders:
         self.session, self.transcript, self.left = session, transcript, {}
         self.names, self.home, self.temps = names, home, [norm(os.path.realpath(t)) for t in temps]
         self.repositories, self.classes, self.inner, self.tasks = {}, {}, {}, {}
+        self.visiting = []
 
     def temporary(self, path):
         path = norm(path)
@@ -306,6 +324,8 @@ class Folders:
             return "neither", None
         if any(self.work_folder(p) for p in places):
             return "work", None
+        if self.names.unnamed_open and self.work_folder(os.path.realpath(repository.gitdir)):
+            return "work", None  # the worktree of a repository that is gone
         strangers, main = [], norm(os.path.realpath(repository.main))
         clone = any(under(main, f) and main != f for f in self.names.folders["clones"])
         for url in repository.remotes:
@@ -318,19 +338,29 @@ class Folders:
             else:
                 kind = "work" if self.names.owner("work-only", key) else "either" if self.names.owner("either", key) else "unnamed"
                 line = "either owner " + "/".join(key.split("/")[:2])
-            if kind == "work":
-                return "work", None
+            if kind == "work" or kind == "neither" and self.names.unnamed_open:
+                return kind, None
             if kind != "either":
                 strangers.append(line)
         if clone and repository.remotes or any(p in self.names.folders["either"] for p in places):
             return "either", None
+        if strangers and self.names.unnamed_open and repository.known:
+            return self.unnamed(repository)
         if strangers:
             return "unnamed", strangers[0]
         if repository.remotes or any(under(p, f) for p in places for f in self.names.folders["either"]):
             return "either", None
+        if self.names.unnamed_open and repository.known:
+            return self.unnamed(repository)
         if all(self.temporary(p) for p in places):
             return "ordinary", None
         return "unnamed", f"either folder {self.tilde(repository.main)}"
+
+    def unnamed(self, repository):
+        """What no line names is open, unless its git settings name a work-only owner in another way: an alias, insteadOf, a branch."""
+        if self.names.names_owner(repository.config) or self.names.names_url(repository.config):
+            return "work", None
+        return "either", None
 
     def of(self, path):
         """Class of a path, the repository's folder, and the line that would name it."""
@@ -344,12 +374,18 @@ class Folders:
         if folder not in self.classes:
             around = self.around(folder)
             answer = ("ordinary", folder, None)
+            if folder in self.visiting:  # two repositories that are each other's remote
+                return "either", folder, None
+            self.visiting.append(folder)
             for i, repository in enumerate(around):
                 kind, line = self.of_repository(repository)
                 if kind in ("work", "neither") or not i:
                     answer = kind, repository.main, line
                 if kind in ("work", "neither"):
                     break
+            self.visiting.pop()
+            if self.visiting:
+                return answer
             self.classes[folder] = answer
         return self.classes[folder]
 
@@ -430,6 +466,9 @@ class Session:
         kinds = [self.folders.of(start) for start in starts]
         self.start = next((k for wanted in ("neither", "work", "unnamed") for k in kinds if k[0] == wanted), kinds[0])
         self.work = self.start[0] == "work"
+        places = [{norm(os.path.realpath(p)) for p in [s] + [r.main for r in self.folders.around(os.path.realpath(s))[:1]]} for s in starts]
+        self.may_read = [] if self.work else [owner for owner, folder in names.readers if all(
+            any(under(p, folder) for p in place) for place in places)]
         self.allow(self.start)
         self.origin = starts[0]
 
@@ -524,7 +563,42 @@ class Session:
     def owner(self, text, anywhere=False):
         """anywhere: a bare owner name counts too, not only one in a URL."""
         if not self.work and (self.names.names_url(text) or anywhere and self.names.names_owner(text)):
-            self.refuse_work("an owner named here")
+            self.refuse_work("an owner named here" + bool(self.may_read) * (
+                f" ({', '.join(self.may_read)}: only settings and lists may be read from here, by `gh api` GET)"))
+
+    def reads_settings(self, args):
+        """Whether this `gh` call only reads settings or lists of an owner that a may-read line opens to this session."""
+        endpoint, method, fields, rest = None, None, False, [plain(a) for a in args]
+        if not self.may_read or rest[:1] != ["api"]:
+            return False
+        rest.pop(0)
+        while rest:
+            arg = rest.pop(0)
+            match = re.fullmatch(r"(-[A-Za-z])=?(.+)|(--[a-z-]+)=(.*)", arg, re.S)
+            name, value = (match[1] or match[3], match[2] if match[1] else match[4]) if match else (arg, None)
+            if name in GH_VALUES:
+                value = value if value is not None else rest.pop(0) if rest else ""
+                if name in ("-X", "--method"):
+                    if value.upper() != "GET":
+                        return False
+                    method = "GET"
+                elif name in ("-f", "--raw-field", "-F", "--field"):
+                    fields = True
+                    if name in ("-F", "--field") and value.partition("=")[2].startswith("@"):
+                        return False
+                elif name in ("-H", "--header") and not re.match(r"(accept|x-github-api-version)\s*:[^\r\n]*$", value, re.I):
+                    return False
+            elif arg not in GH_FLAGS and (arg.startswith("-") or endpoint):
+                return False
+            elif arg not in GH_FLAGS:
+                endpoint = arg
+        if not endpoint or fields and not method:
+            return False
+        path = re.sub(r"^https://api\.github\.com/|^/", "", endpoint).partition("?")[0].casefold().rstrip("/")
+        if re.search(r"[%#\\\s]|(^|/)\.{0,2}(/|$)", path):
+            return False
+        return any(host == "github.com" and form.fullmatch(path) for owner in self.may_read for host, _, name in [owner.partition("/")]
+                   for form in [re.compile(SETTINGS.replace("OWNER", re.escape(name)), re.X)])
 
     # tools
 
@@ -750,6 +824,10 @@ class Command:
         return bool(self.words or self.redirects or self.nested)
 
 
+class Expanded(str):
+    """A here document in which the shell itself still replaces $x and $(...)."""
+
+
 class Parser:
     """Splits a bash or zsh command; keeps quoted glob characters, variables and arrays apart."""
 
@@ -840,16 +918,17 @@ class Parser:
             self.at += 1
         if not self.peek() or self.peek() in "\n;|)":
             raise Unreadable
+        begin = self.at
         word = self.word(command)[0]
         if operator in ("<<", "<<-"):
-            self.waiting.append((command, plain(word), operator == "<<-"))
+            self.waiting.append((command, plain(word), operator == "<<-", bool(re.search(r"['\"\\]", self.text[begin:self.at]))))
         elif operator == "<<<":
             command.heres.append(word)
         elif not (operator.endswith("&") and re.fullmatch(r"[\d-]+", word)):
             command.redirects.append((operator, word))
 
     def here_documents(self):
-        for command, stop, indented in self.waiting:
+        for command, stop, indented, quoted in self.waiting:
             lines = []
             while True:
                 if self.at >= len(self.text):
@@ -860,7 +939,12 @@ class Parser:
                 if (line.lstrip("\t") if indented else line) == stop:
                     break
                 lines.append(line)
-            command.heres.append("\n".join(lines))
+            text = "\n".join(lines)
+            command.heres.append(text if quoted or not re.search(r"[$`]", text) else Expanded(text))
+            if isinstance(command.heres[-1], Expanded):
+                inner = Parser(text)
+                while inner.peek():
+                    inner.piece(command, True)
         self.waiting = []
 
     def word(self, command):
@@ -992,6 +1076,72 @@ def plain(text):
     return re.sub("[\ue100-\ue1ff]", lambda m: chr(ord(m[0]) - QUOTED), text)
 
 
+TEXT_CALLS = {"print", "len", "str", "int", "sorted", "min", "max", "sum", "enumerate", "zip", "range", "repr", "list", "set", "dict",
+              "tuple", "any", "all", "True", "False", "None"}
+TEXT_METHODS = {"read", "write", "readline", "readlines", "writelines", "close", "read_text", "write_text", "replace", "index", "rindex", "find",
+                "rfind", "count", "split", "rsplit", "splitlines", "partition", "rpartition", "join", "strip", "lstrip", "rstrip", "startswith",
+                "endswith", "removeprefix", "removesuffix", "lower", "upper", "title", "format", "encode", "decode", "append", "extend", "insert",
+                "pop", "items", "keys", "values", "get", "sort", "reverse", "sub", "subn", "search", "match", "fullmatch", "findall", "finditer",
+                "compile", "escape", "load", "loads", "dump", "dumps", "group", "groups", "start", "end", "span", "S", "M", "I", "X", "DOTALL", "MULTILINE", "Path"}
+
+
+def files_of_text_edit(code):
+    """The files that Python opens, as [(path, writes)], if it surely does nothing but edit text in files it names outright;
+    else None. So a note may speak of a closed folder. Every name, attribute and import has to be a known harmless one."""
+    import ast
+    import warnings
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    nodes, files, openers = list(ast.walk(tree)), [], set()
+    on_file = {id(n.value) for n in nodes if isinstance(n, ast.Attribute) and n.attr in ("read_text", "write_text")}
+    stored = [n.id for n in nodes if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)] + [
+        n.arg for n in nodes if isinstance(n, ast.arg)] + [n.name for n in nodes if isinstance(n, (ast.FunctionDef, ast.ExceptHandler)) and n.name]
+    texts = {n.targets[0].id: n.value.value for n in nodes if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+             and len(n.targets) == 1 and isinstance(n.value, ast.Constant) and stored.count(n.targets[0].id) == 1}
+    known = TEXT_CALLS | set(stored)
+    if known & {"open", "Path", "pathlib"} or any(isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef, ast.Global, ast.Nonlocal, ast.Starred))
+                                                 or getattr(n, "decorator_list", None) or isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div)
+                                                 or type(n).__name__.startswith("Match") for n in nodes):
+        return None
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            if any(a.name not in ("re", "json", "pathlib") or a.asname for a in node.names):
+                return None
+            known |= {a.name for a in node.names} - {"pathlib"}
+        elif isinstance(node, ast.ImportFrom):
+            if node.module != "pathlib" or node.level or any(a.name != "Path" or a.asname for a in node.names):
+                return None
+        elif isinstance(node, ast.Call):
+            called = node.func
+            if isinstance(called, ast.Attribute) and called.attr == "Path" and isinstance(called.value, ast.Name) and called.value.id == "pathlib":
+                openers.add(id(called.value))
+            elif not (isinstance(called, ast.Name) and called.id in ("open", "Path")):
+                if not isinstance(called, (ast.Name, ast.Attribute)) or isinstance(called, ast.Attribute) and called.attr == "Path":
+                    return None
+                continue
+            openers.add(id(called))
+            first = node.args[0] if node.args else None
+            path = first.value if isinstance(first, ast.Constant) else texts.get(first.id) if isinstance(first, ast.Name) else None
+            modes = node.args[1:2] + [k.value for k in node.keywords if k.arg == "mode"]
+            is_open = isinstance(called, ast.Name) and called.id == "open"
+            if not is_open and (len(node.args) != 1 or id(node) not in on_file):
+                return None  # Path.replace moves a file, Path(a, b) joins
+            if not isinstance(path, str) or any(k.arg not in ("mode", "encoding", "errors", "newline") for k in node.keywords):
+                return None
+            reads = is_open and all(
+                isinstance(m, ast.Constant) and not set(str(m.value)) & set("wax+") for m in modes)
+            files.append((path, not reads))
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and node.attr not in TEXT_METHODS or isinstance(node, ast.Name) and isinstance(
+                node.ctx, ast.Load) and node.id not in known and id(node) not in openers:
+            return None
+    return files
+
+
 def fill(word, stands, value):
     return plain(word).replace(stands, value) if stands in plain(word) else word
 
@@ -1112,6 +1262,28 @@ def left_out_by_find(words, start, folder, home):
                 continue
         at += 1
     return out and (files or not runs)
+
+
+GH_VALUES = {"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache"}
+GH_FLAGS = {"--paginate", "--slurp", "-i", "--include", "--silent"}
+# What a may-read line opens, as GitHub's API names it: settings and lists, never contents, history, issues, alerts, logs or payloads
+SETTINGS = r"""
+orgs/OWNER(/(members|memberships|public_members|outside_collaborators|blocks|invitations|failed_invitations)(/[^/]+)?
+ |/teams(/[^/]+(/(members|memberships/[^/]+|repos(/[^/]+/[^/]+)?|teams|invitations|external-groups))?)?
+ |/(repos|installations|security-managers|issue-types|custom-repository-roles|organization-fine-grained-permissions)
+ |/organization-roles(/[^/]+(/(teams|users))?)?|/settings/.+|/hooks(/[^/]+(/config)?)?|/rulesets(/\d+)?|/properties/.+
+ |/actions/(permissions|variables|secrets|oidc|cache|policies|runners|runner-groups|hosted-runners)(/.+)?
+ |/(dependabot|codespaces)/(secrets|repository-access)(/.+)?|/agents/(variables|secrets)(/.+)?|/private-registries(/.+)?
+ |/interaction-limits(/.+)?|/copilot/(policies|coding-agent|code-review)/.+|/code-security/configurations(/.+)?
+ |/code-scanning/ai-scan|/secret-scanning/pattern-configurations)?
+|repos/OWNER/[^/]+(/(branches|teams|topics|labels|keys|autolinks|pages|invitations|installation|vulnerability-alerts|automated-security-fixes
+   |private-vulnerability-reporting|immutable-releases|code-security-configuration|properties/values)
+ |/branches/[^/]+/protection(/.+)?|/rulesets(/\d+)?|/rules/branches/[^/]+|/hooks(/[^/]+(/config)?)?|/collaborators(/[^/]+(/permission)?)?
+ |/actions/(permissions|variables|secrets|organization-secrets|organization-variables|oidc|policies)(/.+)?
+ |/actions/cache/(storage|retention)-limit|/environments(/[^/]+(/(variables|secrets|deployment-branch-policies|deployment_protection_rules)(/.+)?)?)?
+ |/dependabot/(secrets(/.+)?|runner-settings)|/codespaces/secrets(/.+)?|/agents/(variables|secrets)(/.+)?|/interaction-limits(/.+)?
+ |/code-scanning/default-setup|/code-quality/setup|/copilot/code-review/settings)?
+|users/OWNER(/repos)?|user/memberships/orgs/OWNER"""
 
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
@@ -1258,6 +1430,17 @@ class Shell:
         for path in embedded(text):
             self.path(path, "write" if self.session.work and WRITING.search(text) and under(
                 re.sub("^~", self.session.home, path), self.session.home) else mode)
+
+    def python(self, text):
+        """As code, but what only edits text in named files is judged by these files and not by what the text says."""
+        try:
+            self.code(text)
+        except Refused:
+            files = None if isinstance(text, Expanded) or UNKNOWN in text else files_of_text_edit(plain(text))
+            if files is None:
+                raise
+            for path, writes in files:
+                self.path(path, "write" if writes else "use")
 
     def argument(self, word, mode="use", cwd=None, depth=None):
         self.session.owner(plain(word))
@@ -1417,11 +1600,12 @@ class Shell:
             for here in heres:
                 self.run_text(plain(here))
         elif CODE.match(program):
+            code = self.python if program.startswith("python") else self.code
             for text in heres:
-                self.code(text)
+                code(text)
             for i, arg in enumerate(args):
                 if re.fullmatch(r"-[A-Za-z]*[ceEp]", arg) and i + 1 < len(args):
-                    self.code(args[i + 1])
+                    code(args[i + 1])
                     args = args[:i] + args[i + 2:]
                     break
         self.arguments(program, args, cwd)
@@ -1465,6 +1649,8 @@ class Shell:
                     session.owner(plain(arg), True)
             if session.work and verb and verb not in GIT_READS and base:
                 self.path(base, "write")
+        elif program == "gh" and session.reads_settings(args):
+            return
         elif program in ("gh", "glab", "hub"):
             for arg in args:
                 session.owner(plain(arg), True)

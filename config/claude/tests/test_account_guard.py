@@ -505,6 +505,137 @@ class Neither(Case):
         self.refused(self.prompt(self.own), "broken")
 
 
+class Unnamed(Case):
+    """The line "either unnamed"."""
+
+    def setUp(self):
+        super().setUp()
+        self.list.write_text(LIST + "either unnamed\n")
+
+    def config(self, repo, text):
+        with (repo / ".git/config").open("a") as file:
+            file.write(text)
+        return repo
+
+    def test_what_no_line_names_is_open(self):
+        for repo in self.stray, self.loose, self.repo("plans/z", "https://gitlab.com/stranger/x"), self.worktree(self.stray, "trees/s"):
+            for account in None, WORK:
+                self.allowed(self.prompt(repo, account))
+                self.allowed(self.bash(f"cat {repo}/a; grep -r x {repo}", account=account))
+        self.refused(self.tool("Write", self.app, WORK, file_path=str(self.stray / "a")), "outside")
+
+    def test_work_only_wins(self):
+        repos = [self.repo(f"other/r{i}", url) for i, url in enumerate((
+            "https://github.com/Acme-Corp/x", "git@github.com:acme-corp/x.git", "work:Acme-Corp/x.git", "git.acme.example:x", str(self.app),
+            "https://x.git.acme.example/x", "ssh://git@ssh.github.com:443/Acme-Corp/x"))]
+        repos += [self.repo("other/two", "https://github.com/stranger/x", "work:Acme-Corp/x"), self.far, self.app,
+                  self.config(self.repo("other/rewritten", "w:x"), '[url "https://github.com/Acme-Corp/"]\n\tinsteadOf = w:\n'),
+                  self.config(self.repo("other/branch"), '[branch "main"]\n\tremote = https://github.com/Acme-Corp/x\n'),
+                  self.worktree(self.app, "trees/app"), self.worktree(self.far, "trees/far")]
+        for repo in repos:
+            with self.subTest(str(repo)):
+                self.refused(self.prompt(repo), "work only")
+                self.refused(self.bash(f"cat {repo}/a"), "work only")
+                self.allowed(self.prompt(repo, WORK))
+        self.all_refused(("grep -r x ~/Code", "grep -r x ~/other"))
+
+    def test_a_worktree_whose_main_repository_is_gone(self):
+        for gitdir, refusal in (self.home / "Code/acme/gone/.git/worktrees/w", "work only"), (self.home / "x/.git/worktrees/w", "not named"):
+            tree = self.home / "trees" / refusal
+            tree.mkdir(parents=True)
+            (tree / ".git").write_text(f"gitdir: {gitdir}\n")
+            self.refused(self.prompt(tree), refusal)
+
+    def test_neither_wins(self):
+        inner = self.repo("Code/closed/x", "https://github.com/someone/x")
+        for repo in inner, self.repo("other/copy", str(inner)), self.worktree(inner, "trees/c"):
+            for account in None, WORK:
+                self.refused(self.prompt(repo, account), "neither")
+
+    def test_repositories_that_name_each_other(self):
+        a, b = self.home / "other/a", self.home / "other/b"
+        self.repo("other/a", str(b))
+        self.repo("other/b", str(a), "https://github.com/Acme-Corp/x")
+        for first, second in (a, b), (b, a):
+            self.refused(self.bash(f"cat {first}/x"), "work only")
+            self.refused(self.bash(f"cat {second}/x; cat {first}/x"), "work only")
+
+    def test_line(self):
+        for line in "neither unnamed", "work-only unnamed", "either unnamed folder", "either unnamed ~/x":
+            self.list.write_text(LIST + line)
+            self.refused(self.prompt(self.own), "broken")
+        self.list.write_text("either unnamed\neither owner github.com/someone\n")
+        self.refused(self.prompt(self.own), "nothing work-only")
+
+    def test_messages_and_sessions(self):
+        config = self.home / ".claude-work"
+        (config / "sessions").mkdir(parents=True)
+        (config / "sessions/1.json").write_text(json.dumps({"name": "stray-01", "cwd": str(self.stray)}))
+        self.refused(self.tool("SendMessage", self.app, WORK, to="stray-01", message="x"), "message")
+
+
+class MayRead(Case):
+    """The line "may-read owner HOST/OWNER from FOLDER"."""
+
+    def setUp(self):
+        super().setUp()
+        self.list.write_text(LIST + "may-read owner github.com/Acme-Corp from ~/Code/own\n")
+
+    def test_settings_and_lists(self):
+        commands = [f"gh api {path}" for path in (
+            "orgs/Acme-Corp", "/orgs/acme-corp/members", "'orgs/Acme-Corp/members?role=admin&per_page=100' --jq '.[].login'",
+            "orgs/Acme-Corp/teams --paginate", "orgs/Acme-Corp/teams/core/members", "orgs/Acme-Corp/teams/core/repos -q .",
+            "orgs/Acme-Corp/repos --paginate --slurp", "orgs/Acme-Corp/actions/permissions", "orgs/Acme-Corp/settings/immutable-releases",
+            "orgs/Acme-Corp/rulesets/7", "orgs/Acme-Corp/hooks", "orgs/Acme-Corp/properties/schema", "https://api.github.com/orgs/Acme-Corp",
+            "repos/Acme-Corp/x", "repos/Acme-Corp/x/branches/main/protection", "repos/Acme-Corp/x/rulesets", "repos/Acme-Corp/x/actions/permissions/workflow",
+            "repos/Acme-Corp/x/environments", "repos/Acme-Corp/x/collaborators", "repos/Acme-Corp/x/properties/values", "repos/Acme-Corp/x/hooks/1",
+            "-X GET orgs/Acme-Corp/repos -f type=private", "--method=get orgs/Acme-Corp", "-XGET orgs/Acme-Corp -i",
+            "-H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' orgs/Acme-Corp",
+            "user/memberships/orgs/Acme-Corp", "users/Acme-Corp/repos")]
+        commands += ["o=Acme-Corp; for s in $(gh api orgs/$o/teams --jq '.[].slug'); do gh api \"orgs/$o/teams/$s/members\" > /tmp/x; done",
+                     "gh api orgs/Acme-Corp/repos --jq '.[].name' | while read r; do gh api repos/Acme-Corp/$r/rulesets; done"]
+        for account in None, WORK:
+            self.all_allowed(commands, account=account)
+            self.all_allowed(commands[:3], start=self.worktree(self.own, f"trees/own{account and 1}"
+                                                               ) if not account else self.home / "trees/ownNone", account=account)
+        for start in self.diary, self.home, self.home / "Code":
+            self.all_refused(commands, start=start)
+        moved = self.scratch / "t.jsonl"
+        moved.write_text(json.dumps({"cwd": str(self.diary)}) + "\n")
+        self.refused(self.judge({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": commands[0]}}, self.own,
+                                transcript=moved))
+
+    def test_all_else_stays_closed(self):
+        self.all_refused([f"gh api {path}" for path in (
+            "repos/Acme-Corp/x/contents/a", "repos/Acme-Corp/x/readme", "repos/Acme-Corp/x/license", "repos/Acme-Corp/x/tarball", "repos/Acme-Corp/x/zipball/main",
+            "repos/Acme-Corp/x/git/trees/main", "repos/Acme-Corp/x/git/blobs/1", "repos/Acme-Corp/x/commits", "repos/Acme-Corp/x/compare/a...b",
+            "repos/Acme-Corp/x/branches/main", "repos/Acme-Corp/x/issues", "repos/Acme-Corp/x/pulls/1", "repos/Acme-Corp/x/pulls/1/files", "repos/Acme-Corp/x/releases",
+            "repos/Acme-Corp/x/actions/runs", "repos/Acme-Corp/x/actions/jobs/1/logs", "repos/Acme-Corp/x/actions/artifacts", "repos/Acme-Corp/x/hooks/1/deliveries",
+            "repos/Acme-Corp/x/secret-scanning/alerts", "repos/Acme-Corp/x/code-scanning/alerts", "repos/Acme-Corp/x/environments/../contents/a",
+            "repos/Acme-Corp/x/rulesets/%2e%2e/contents/a", "repos/Acme-Corp/x//contents/a", "repos/Acme-Corp/x/branches/contents", "repos/Acme-Corp/x/forks",
+            "orgs/Acme-Corp/issues", "orgs/Acme-Corp/migrations", "orgs/Acme-Corp/events", "orgs/Acme-Corp/audit-log", "orgs/Acme-Corp/teams/core/discussions",
+            "orgs/Acme-Corp/secret-scanning/alerts", "orgs/Acme-Corp/packages", "orgs/Acme-Corp/projects", "'search/code?q=org:Acme-Corp+x'",
+            "-X POST orgs/Acme-Corp/teams", "-XDELETE repos/Acme-Corp/x", "-iXDELETE repos/Acme-Corp/x", "--method PATCH orgs/Acme-Corp", "-X $m orgs/Acme-Corp",
+            "orgs/Acme-Corp/teams -f name=x", "orgs/Acme-Corp/teams --field name=x", "orgs/Acme-Corp --input x.json", "-X GET -X PUT orgs/Acme-Corp",
+            "-X GET orgs/Acme-Corp -F q=@README.md", "orgs/Acme-Corp -H 'X-HTTP-Method-Override: DELETE'", "orgs/Acme-Corp --hostname git.example.org",
+            "graphql -f query='{organization(login:\"Acme-Corp\"){id}}'", "orgs/Acme-Corp orgs/x", "orgs/Acme-Corp > ~/Code/acme/x", "orgs/Acme-Corp --unknown")])
+        self.all_refused(("gh repo view Acme-Corp/x", "gh repo list Acme-Corp", "gh repo clone Acme-Corp/x", "gh search code x --owner Acme-Corp",
+                          "git clone https://github.com/Acme-Corp/x", "git ls-remote https://github.com/Acme-Corp/x", "gh issue list -R Acme-Corp/x",
+                          "curl https://api.github.com/orgs/Acme-Corp", "gh api orgs/git.acme.example", "cat ~/Code/acme/app/now.md", "cat ~/Code/far/a",
+                          "gh api orgs/Acme-Corp; gh repo view Acme-Corp/x", "GH_REPO=Acme-Corp/x gh api orgs/Acme-Corp"))
+        self.refused(self.tool("WebFetch", url="https://api.github.com/orgs/Acme-Corp", prompt="x"))
+        self.refused(self.tool("Agent", isolation="remote", prompt="gh api orgs/Acme-Corp"))
+        self.refused(self.prompt(self.far))
+
+    def test_line(self):
+        for line in ("may-read owner github.com/Acme-Corp", "may-read owner github.com from ~/Code/own", "may-read folder ~/x from ~/Code/own",
+                     "may-read owner github.com/Acme-Corp from own", "may-read owner github.com/a/b from ~/Code/own"):
+            self.list.write_text(LIST + line)
+            self.refused(self.prompt(self.own), "broken")
+        self.list.write_text(LIST + "may-read owner github.com/Acme-Corp from ~/Code/acme\n")
+        self.refused(self.bash("gh api orgs/Acme-Corp"), "work only")
+
+
 class Chooser(Case):
     def test_pick_and_status(self):
         for start, account in (self.own, None), (self.own, WORK), (self.app, WORK):
@@ -589,6 +720,11 @@ class Shell(Case):
             "cat ~/Code/stray/README.md",
             f"cat '/System/Volumes/Data{app}/now.md'",
         ))
+
+    def test_here_documents_that_the_shell_fills_in(self):
+        self.all_refused(("cat <<E\n$(cat ~/Code/acme/x)\nE", "cat > a <<-E\n\ta `cat ~/Code/acme/x`\nE", "cat <<E\na ${x:-$(cat ~/Code/acme/x)}\nE"))
+        self.all_allowed(("cat <<'E'\n$(cat ~/Code/acme/x)\nE", 'cat <<"E"\n`cat ~/Code/acme/x`\nE', "cat <<\\E\n$(cat ~/Code/acme/x)\nE",
+                          "cat <<E\n\\$(cat ~/Code/acme/x) $x ${y} $(date) it's \"~/Code/acme/x\"\nE"))
 
     def test_search_from_a_parent(self):
         self.all_refused((
@@ -700,6 +836,28 @@ class Shell(Case):
         self.allowed(self.bash("export CLAUDE_CONFIG_DIR=~/.claude-work; claude --bg x"))
         self.refused(self.bash("unset CLAUDE_CONFIG_DIR; claude --bg x", self.app, WORK), "private")
         self.allowed(self.bash("unset CLAUDE_CONFIG_DIR; claude --bg x", self.own, WORK))
+
+    def test_python_that_only_edits_text(self):
+        note = "see ~/Code/acme/app, grep ~/Code and https://github.com/Acme-Corp/x"
+        self.all_allowed([f"python3 - <<'E'\n{code}\nE" for code in (
+            f"s = open('now.md').read()\na = s.index('x')\ns = s[:a] + '{note}' + s[a:]\nopen('now.md', 'w').write(s)",
+            f"import re\np = 'now.md'\ns = open(p).read()\nassert s.count('a') == 1, 'b'\nopen(p, 'w').write(re.sub('a', '{note}', s))",
+            f"from pathlib import Path\nPath('now.md').write_text(Path('a.md').read_text().replace('a', '{note}'))",
+            f"with open('now.md', 'a') as f:\n    f.write('{note}')\nprint(len('x'))",
+            f"def put(s, a, b):\n    return s.replace(a, b)\nopen('x', 'w').write(put(open('x').read(), 'a', '{note}'))")])
+        self.allowed(self.bash(f"python3 -c \"open('x', 'w').write('{note}')\""))
+        self.all_refused([f"python3 - <<'E'\nnote = '{note}'\n{code}\nE" for code in (
+            "print(open('../acme/app/now.md').read())", "p = '../acme/app/now.md'\nprint(open(p).read())", "print(open(note[4:17]).read())",
+            "for p in ['a', '../acme/x']:\n    print(open(p).read())", "p = 'a'\np = note[4:]\nopen(p)", "f = open\nf('a')", "import os\nos.listdir('a')",
+            "import subprocess", "eval('1')", "__import__('os')", "getattr(note, 'x')", "from pathlib import Path\nPath('..').glob('*')",
+            "from pathlib import Path\nprint((Path('..') / 'acme').read_text())", "import pathlib\npathlib.os.system('ls')", "exec(note)",
+            "(lambda f: f('a'))(open)", "print(map(open, ['a']))", "@open\ndef f(): pass", "open(*['a'])", "open(file='a')", "import re as open2, os",
+            "class A:\n    pass", "print('unfinished", "from pathlib import *\nPath('a')", "def f(p=open): return p", "open(0).read()",
+            "x = ''.__class__", "global_ = globals()", "from pathlib import Path as P\nP(note)",
+            "from pathlib import Path\nPath('now.md').replace('../acme/x')", "from pathlib import Path\nPath('..', 'acme/x').read_text()",
+            "from pathlib import Path\np = Path('a')\np.write_text('')", "import pathlib\nprint(pathlib.Path('../acme/x').read_text())")])
+        self.all_refused(("python3 - <<E\nprint('$(cat ~/Code/acme/x)')\nE", "python3 -c \"print('$x ~/Code/acme/x')\""))
+        self.refused(self.bash(f"python3 - <<'E'\nopen('{self.home}/notes/a', 'w').write('~/x')\nE", self.app, WORK), "outside")
 
     def test_unreadable_command(self):
         self.refused(self.bash("echo 'oops ~/Code/acme/app/now.md"))
