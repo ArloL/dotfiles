@@ -66,7 +66,8 @@ def read(path, size=1 << 18):
 
 class List:
     def __init__(self, path, home):
-        self.path, self.folders, self.owners = path, {"work-only": [], "either": []}, {"work-only": [], "either": []}
+        self.path, self.spelled = path, {}
+        self.folders, self.owners = {"work-only": [], "either": []}, {"work-only": [], "either": []}
         try:
             with open(path, encoding="utf-8") as file:
                 lines = file.read().splitlines()
@@ -79,7 +80,9 @@ class List:
             match = re.fullmatch(r"(work-only|either)\s+(folder|owner)\s+(\S.*)", line)
             value = match and match[3]
             if match and match[2] == "folder" and re.match(r"~?/", value):
-                self.folders[match[1]].append(norm(os.path.realpath(home + value[1:] if value[0] == "~" else value)))
+                folder = os.path.realpath(home + value[1:] if value[0] == "~" else value)
+                self.folders[match[1]].append(norm(folder))
+                self.spelled[norm(folder)] = folder
             elif match and match[2] == "owner" and re.fullmatch(r"[\w-]+(\.[\w-]+)+(/[\w.-]+)*", value):
                 self.owners[match[1]].append(value.casefold())
             else:
@@ -227,7 +230,8 @@ class Folders:
 
     def private_matter(self, folder):
         """Unnamed repositories tools must keep out of: not caches, plugins, package managers or temporary clones."""
-        return under(folder, self.home) and "/." not in folder[len(self.home):] and not self.temporary(folder)
+        inner = folder[len(self.home):]
+        return under(folder, self.home) and "/." not in inner and not inner.startswith("/Library/") and not self.temporary(folder)
 
     def below(self, folder, depth=None):
         """The first work-only or unnamed place a search from this folder gets into."""
@@ -235,7 +239,7 @@ class Folders:
         for root in self.names.folders["work-only"]:
             if under(root, here) and root != here and (
                     depth is None or depth > root[len(here):].strip("/").count("/") + 1):
-                return "work", root, None
+                return "work", self.names.spelled[root], None
         for config in ".claude", ".claude-work":
             projects = os.path.join(self.home, config, "projects")
             if under(norm(projects), here) and depth is None:
@@ -244,10 +248,10 @@ class Folders:
                         return "work", os.path.join(projects, name), None
         if self.around(os.path.realpath(folder)):
             return None
-        todo, budget = [(os.path.realpath(folder), 1)], 1500
+        todo, budget = [(os.path.realpath(folder), 1)], 2000
         while todo and budget > 0:
             parent, level = todo.pop(0)
-            for name in self.children(parent):
+            for name in self.children(parent)[:budget]:
                 budget -= 1
                 child = os.path.join(parent, name)
                 if os.path.lexists(os.path.join(child, ".git")):
@@ -355,13 +359,13 @@ class Session:
                 if i >= len(wanted):
                     if mode != "search":
                         break
-                    return "work", root, None
+                    return "work", self.names.spelled[root], None
                 if wanted[i] == "**":
-                    return "work", root, None
+                    return "work", self.names.spelled[root], None
                 if not fnmatch.fnmatchcase(part, wanted[i]):
                     break
             else:
-                return "work", root, None
+                return "work", self.names.spelled[root], None
         if not self.folders.around(base):
             for name in self.folders.children(base)[:500]:
                 child = os.path.join(base, name)
@@ -473,12 +477,12 @@ class Session:
         settings = options.get("--settings", [])
         full = any(os.path.realpath(os.path.join(cwd, re.sub("^~", self.home, s))) ==
                    os.path.realpath(self.home + "/.claude/settings.json") for s in settings if len(s) < 1000)
-        off = any("disableAllHooks" in s or "disableAllHooks" in read(os.path.join(cwd, re.sub("^~", self.home, s)))
-                  for s in settings if len(s) < 100000)
+        off = any(word in s or len(s) < 1000 and word in read(os.path.join(cwd, re.sub("^~", self.home, s)))
+                  for s in settings for word in ("disableAllHooks", "CLAUDE_CONFIG_DIR"))
         if off or options.keys() & {"--bare", "--safe-mode", "--restricted"} or not full and any(
                 "user" not in s.split(",") for s in options.get("--setting-sources", [])):
-            raise Refused("this starts Claude without the account guard. Leave out --bare, --safe-mode, --restricted and "
-                          "disableAllHooks; with --setting-sources add --settings ~/.claude/settings.json.")
+            raise Refused("this starts Claude without the account guard. Leave out --bare, --safe-mode, --restricted, "
+                          "disableAllHooks and CLAUDE_CONFIG_DIR in --settings; with --setting-sources add --settings ~/.claude/settings.json.")
         if options.keys() & {"--cloud", "--environment", "--teleport"} or args[:1] == ["ultrareview"]:
             for arg in args:
                 self.owner(arg, True)
@@ -499,7 +503,10 @@ class Session:
 def embedded(text):
     """Absolute and ~ paths inside code or prose."""
     text = re.sub(r"\$\{?HOME\}?", "~", text)
-    return [m[0] for m in re.finditer(r"(?<![\w.$}/:*\\~)-])(?:~|/[\w.@+-]+)(?:/[^\s'\"`;|&<>(){}:,\\]*)?(?![\w])", text)
+    text = re.sub(r"Path\.home\(\)\s*/\s*(['\"])", r"\1~/", text)
+    text = re.sub(r"Path\.home\(\)|expanduser\((['\"])~\1\)", " ~/ ", text)
+    text = re.sub(r"(?:process\.env\.HOME|(?:os\.environ|ENV)\[['\"]HOME['\"]\])\s*\+\s*(['\"])/", r"\1~/", text)
+    return [m[0] for m in re.finditer(r"(?<![\w.$}/:*\\~)-])(?:~(?=/)|/[.@+-]*\w[\w.@+-]*)(?:/[^\s'\"`;|&<>(){}:,\\]*)?(?![\w])", text)
             if len(m[0]) < 1000] + re.findall(r"(?<=file://)/[^\s'\"`]+", text)
 
 
@@ -759,7 +766,8 @@ WRAPPERS = {"sudo", "env", "nohup", "nice", "command", "exec", "caffeinate", "st
 VALUED = {"sudo": "-u -g -C", "env": "-u -C -S", "nice": "-n", "timeout": "-s -k", "gtimeout": "-s -k", "exec": "-a",
           "xargs": "-I -n -P -L -d -E -s -J -R", "caffeinate": "-t -w", "stdbuf": "-i -o -e"}
 SEARCH = {"rg", "ag", "ack", "fd", "find", "tree", "du", "tar", "zip", "rsync", "ditto", "tokei", "cloc", "scc", "ctags",
-          "gitleaks", "ncdu", "gfind", "code", "cursor", "zed", "trufflehog", "semgrep", "7z", "open"}
+          "gitleaks", "ncdu", "gfind", "code", "cursor", "zed", "trufflehog", "semgrep", "7z", "open",
+          "docker", "podman"}
 RECURSIVE_FLAG = {"grep": "rR", "egrep": "rR", "fgrep": "rR", "ggrep": "rR", "ls": "R", "gls": "R", "cp": "rRa", "scp": "r",
                   "rm": "rR", "chmod": "R", "chown": "R", "diff": "r", "zgrep": "rR", "wc": "", "eza": "TR"}
 PATTERN_FIRST = {"grep", "egrep", "fgrep", "ggrep", "zgrep", "rg", "ag", "ack", "fd", "sed", "gsed", "awk", "gawk", "jq", "yq"}
@@ -841,6 +849,8 @@ class Shell:
         self.session.owner(text)
         text = plain(text)
         mode = "search" if WALKS.search(text) else "use"
+        if mode == "search" and self.cwd and not self.session.folders.around(os.path.realpath(self.cwd)):
+            self.path(self.cwd, mode)
         for path in embedded(text):
             self.path(path, "write" if self.session.work and WRITING.search(text) and under(
                 re.sub("^~", self.session.home, path), self.session.home) else mode)
@@ -1009,7 +1019,7 @@ class Shell:
 
         if program in ("mdfind", "mdls", "locate"):
             only = args[args.index("-onlyin") + 1:][:1] if "-onlyin" in args else ["/"]
-            for path in only if program != "mdls" else []:
+            for path in only if program != "mdls" and not any("kMDItemCFBundleIdentifier" in a for a in args) else []:
                 self.path(path, "search")
             return
         if program in MESSAGE or program in ("glab", "hub"):

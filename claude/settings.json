@@ -76,6 +76,30 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; exec $p -I -S ~/.config/claude/account_guard.py",
+            "timeout": 60,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; exec $p -I -S ~/.config/claude/account_guard.py",
+            "timeout": 60,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "hooks": [

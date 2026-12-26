@@ -212,6 +212,11 @@ class Tools(Case):
         deep = self.repo("other/deep", "https://github.com/Acme-Corp/deep")
         self.refused(self.bash(f"grep -r x {deep.parent}"))
 
+    def test_caches_and_temporary_clones_may_be_unnamed(self):
+        for path in ".cache/x", "Library/Caches/x":
+            self.allowed(self.bash(f"cat {self.repo(path, 'https://github.com/stranger/x')}/a"))
+            self.refused(self.bash(f"cat {self.repo(path + 'y', 'https://github.com/Acme-Corp/x')}/a"))
+
     def test_enter_and_send(self):
         self.refused(self.tool("EnterWorktree", path=str(self.app)))
         self.refused(self.tool("SendUserFile", files=[str(self.app / "now.md")]))
@@ -290,6 +295,10 @@ class Shell(Case):
             "grep -r x ~/Code", "grep -rn x ~", "rg x ~/Code", "cd ~/Code && rg x", "cd ~/Code && grep -rn x .",
             "find ~/Code -name '*.md'", "find / -name now.md", "ls -R ~/Code", "tree ~/Code", "mdfind now.md",
             "find ~/Code -maxdepth 3 -name '*.md'", "du -sh ~/Code", "cp -R ~/Code /tmp/x", "rsync -a ~/Code/ x",
+            "python3 -c \"import pathlib; (pathlib.Path.home() / 'Code').rglob('*')\"",
+            "python3 -c \"import os; os.walk(os.path.expanduser('~'))\"",
+            "node -e \"require('fs').readdirSync(process.env.HOME+'/Code/acme')\"",
+            "cd ~/Code && python3 -c \"import glob; glob.glob('*/x')\"", "docker run -v $HOME:/h x",
             "python3 -c \"import os; os.walk(os.path.expanduser('~/Code'))\"",
         ))
 
@@ -303,6 +312,8 @@ class Shell(Case):
             "cd ~/Code/diary && git log", "gh pr create --title x --body 'not ~/Code/acme'",
             "ssh host 'cat ~/Code/acme/x'", "echo \"$(( 3 / 2 ))\" 'it''s'", "case $x in a) ls;; *) pwd;; esac",
             "for f in *.md; do echo $f; done", "f() { ls; }; f", "cat *(N)", "awk '{print $1}' a",
+            "python3 - <<'X'\ns += '## ~~66. Rules~~ DONE' + '/.' + '/../x' + '~'\nimport glob\nX",
+            "mdfind 'kMDItemCFBundleIdentifier == \"some.app\"'",
         ))
 
     def test_unreadable_command(self):
@@ -353,6 +364,7 @@ class Starts(Case):
         self.all_refused((
             "claude --bare -p x", "claude --safe-mode", "claude -p x --setting-sources project",
             "claude -p x --settings '{\"disableAllHooks\": true}'", "claude -p x --restricted",
+            "claude --bg x --settings '{\"env\": {\"CLAUDE_CONFIG_DIR\": \"/x\"}}'",
         ))
         self.all_allowed(("claude -p x --settings '{\"model\": \"haiku\"}'",
                           "claude -p x --setting-sources project --settings ~/.claude/settings.json",
@@ -406,6 +418,16 @@ class Failures(Case):
     def test_no_environment_variable_picks_another_list(self):
         for name in "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "ACCOUNT_GUARD_LIST":
             self.assertEqual(self.script("--list", "/nowhere/list", **{name: str(self.home)}).returncode, 2)
+
+    def test_settings_block_on_failure_and_pick_no_list(self):
+        settings = json.loads((SCRIPT.parents[2] / "claude/settings.json").read_text())
+        for event in "UserPromptSubmit", "PreToolUse":
+            entry, = [e for e in settings["hooks"][event] if "account_guard" in json.dumps(e)]
+            hook, = entry["hooks"]
+            self.assertNotIn("matcher", entry)
+            self.assertEqual(hook["onFailure"], "block")
+            self.assertGreater(hook["timeout"], guard.PATIENCE)
+            self.assertNotIn("--list", hook["command"])
 
     def main(self, **patches):
         with mock.patch.multiple(guard, **patches), mock.patch("sys.stdin", io.StringIO("{}")), \
