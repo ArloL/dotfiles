@@ -205,16 +205,16 @@ def last_active(who):
 # --- work-only sessions: both accounts read the state, so what theirs do is never written there ---
 
 @functools.cache
-def guard_folders():
-    """The guard's classes of folders, None without the guard or its list."""
+def work_only_folder():
+    """Tells of a folder whether it is work only; None without the guard or its list."""
     if not (GUARD.exists() and LIST.exists()):
         return None
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("account_guard", GUARD)
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
-    temps = getattr(guard, "TEMPS", ["/tmp", "/var/tmp", "/var/folders"])
-    return guard.Folders(guard.List(str(LIST), str(ACCOUNTS_HOME)), str(ACCOUNTS_HOME), temps)
+    listed = guard.read_list(str(LIST), str(ACCOUNTS_HOME))
+    return lambda folder: guard.work_only(folder, listed)
 
 
 def folders_of(who):
@@ -231,13 +231,10 @@ def work_only(who):
     """Whether the session was started for a work-only repository; if that can't be told, whether it is on the work account."""
     on_work = os.path.realpath(who["config_dir"]) == os.path.realpath(WORK_ACCOUNT)
     try:
-        folders = guard_folders()
-        if not folders:
-            return False
-        kinds = {folders.of(f)[0] for f in folders_of(who)}
+        is_work_only, folders = work_only_folder(), folders_of(who)
+        return bool(is_work_only) and (any(map(is_work_only, folders)) if folders else on_work)
     except Exception:  # guard or list broken: that is the guard's to say
         return on_work
-    return "work" in kinds or on_work and not (kinds and kinds <= {"either", "ordinary"})
 
 
 def alias(worker):

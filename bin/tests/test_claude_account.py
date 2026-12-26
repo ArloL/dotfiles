@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,8 +26,7 @@ DAY = 24 * HOUR
 LIST = """work-only folder ~/firm
 work-only owner github.com/firm
 either owner github.com/me
-either folder ~/mine
-neither folder ~/closed
+either unnamed
 """
 STAND_IN = """#!/bin/sh
 { pwd; for a; do printf 'arg:%s\\n' "$a"; done; echo "stdin:$(cat)"; env | sed 's/^/env:/'; } > "$0.log"
@@ -199,24 +199,20 @@ class Pick(Case):
         self.assertEqual((code, answer["account"]), (0, "private"))
         self.assertIn("no reading for work", answer["why"])
 
-    def test_unnamed_goes_to_neither_with_the_guards_line(self):
-        self.reading("private", 0, 0)
-        self.reading("work", 0, 0)
-        code, answer = self.pick(self.stranger)
-        self.assertEqual((code, answer["account"]), (2, None))
-        self.assertIn("either owner github.com/nobody", answer["why"])
-
-    def test_unnamed_is_open_where_the_list_says_so(self):
+    def test_what_no_line_names_goes_to_either(self):
         self.trust("work", self.stranger)
         self.reading("private", 95, 10)
         self.reading("work", 10, 10)
-        self.list.write_text(LIST + "either unnamed\n")
-        code, answer = self.pick(self.stranger)
-        self.assertEqual((code, answer["account"]), (0, "work"))
-        self.assertTrue(answer["accounts"]["private"]["allowed"])
-        self.assertEqual(self.run_it("start", self.stranger, "--name", "x-01", "--", "go on")[0], 0)
-        self.assertEqual(self.pick(self.repository("closed/other", "https://github.com/nobody/x"))[0], 2)
-        self.assertFalse(self.pick(self.repository("elsewhere", "https://github.com/firm/x"))[1]["accounts"]["private"]["allowed"])
+        for listed in LIST, LIST.replace("either unnamed\n", ""), LIST + "neither folder ~/stranger\n":
+            self.list.write_text(listed)
+            code, answer = self.pick(self.stranger)
+            self.assertEqual((code, answer["account"], answer["accounts"]["private"]["allowed"]), (0, "work", True))
+
+    def test_a_work_only_owner(self):
+        self.reading("work", 0, 0)
+        code, answer = self.pick(self.repository("elsewhere", "https://github.com/firm/x"), "--account", "private")
+        self.assertEqual((code, answer["account"]), (2, None))
+        self.assertIn("work only", answer["why"])
 
     def test_account_only_among_the_allowed_but_without_room_or_reading(self):
         self.reading("private", 95, 10)
@@ -286,12 +282,17 @@ class Pick(Case):
         self.assertEqual(self.pick("~/mine", HOME=str(self.home))[1]["folder"], str(self.mine))
         self.assertEqual(self.run_it("pick", "")[0], 2)
 
-    def test_a_missing_list_or_folder(self):
-        self.reading("private", 0, 0)
+    def test_a_missing_folder(self):
         self.assertEqual(self.run_it("pick", self.home / "nowhere")[0], 2)
-        self.list.unlink()
-        code, answer = self.pick(self.mine)
-        self.assertEqual((code, answer["account"]), (2, None))
+
+    def test_without_a_list_all_goes_to_either_and_it_says_so(self):
+        self.reading("private", 0, 0)
+        self.trust("private", self.firm)
+        for change in lambda: self.list.write_bytes(b"\xff"), self.list.unlink:
+            change()
+            code, out, err = self.run_it("pick", self.firm)
+            self.assertEqual((code, out.splitlines()[0], len(err.splitlines())), (0, "private", 1), err)
+            self.assertIn(str(self.list), err)
 
     def test_a_machine_with_one_account(self):
         (self.config["work"] / ".claude.json").unlink()
@@ -301,6 +302,7 @@ class Pick(Case):
         code, answer = self.pick(self.mine)
         self.assertEqual((code, answer["account"]), (0, "private"))
         self.assertNotIn("work", answer["why"])
+        self.assertEqual(self.run_it("pick", self.mine)[2], "")
         self.assertEqual(self.pick(self.mine, "--account", "work")[0], 2)
 
 
@@ -410,7 +412,7 @@ class Status(Case):
 
     def test_a_work_only_session_that_went_elsewhere_stays_hidden(self):
         moved = {"cwd": str(self.mine)}
-        log = str(self.config["work"] / "projects" / account.guard.slug(str(self.firm)) / "x.jsonl")
+        log = str(self.config["work"] / "projects" / re.sub("[^A-Za-z0-9]", "-", str(self.firm)) / "x.jsonl")
         for state in {"cwd": str(self.firm)}, {**moved, "originCwd": str(self.firm)}, {**moved, "linkScanPath": log}:
             self.job("work", "moved-direction", **state)
             self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1], state)
@@ -428,29 +430,13 @@ class Status(Case):
         self.assertNotIn("strayed", out)
         self.assertNotIn("placeless", out)
 
-    def test_an_unnamed_folder_on_work_and_a_missing_list_hide_too(self):
+    def test_what_no_line_names_shows_and_so_does_all_without_a_list(self):
         self.session("work", "odd-direction", self.stranger)
-        self.assertNotIn("odd", self.run_it("status", **self.INSIDE)[1])
-        self.list.unlink()
         out = self.run_it("status", **self.INSIDE)[1]
+        self.assertIn("odd-direction", out)
         self.assertNotIn("firm", out)
-        self.assertNotIn("moved", out)
-
-    def test_an_unnamed_folder_shows_where_the_list_opens_it(self):
-        self.session("work", "odd-direction", self.stranger)
-        self.list.write_text(LIST + "either unnamed\n")
-        self.assertIn("odd-direction", self.run_it("status", **self.INSIDE)[1])
-
-    def test_a_folder_for_neither_account(self):
-        closed = self.repository("closed/thing", "https://github.com/me/thing.git")
-        self.session("work", "closed-direction", closed)
-        code, answer = self.pick(closed)
-        self.assertEqual((code, answer["account"]), (2, None))
-        self.assertIn("neither account", answer["why"])
-        self.assertEqual(self.run_it("start", closed, "--name", "x", "--account", "work", "--", "x")[0], 2)
-        self.assertFalse(Path(f"{self.claude}.log").exists())
-        self.assertNotIn("closed", self.run_it("status", **self.INSIDE)[1])
-        self.assertIn("closed-direction", self.run_it("status")[1])
+        self.list.unlink()
+        self.assertIn("firm-direction", self.run_it("status", **self.INSIDE)[1])
 
     def test_a_session_on_work_sees_the_names(self):
         out = self.run_it("status", CLAUDECODE="1", CLAUDE_CONFIG_DIR=str(self.config["work"]))[1]
@@ -547,8 +533,6 @@ class Start(Case):
         code, out = self.start(self.firm, "--account", "private", prompt=f"Read {self.brief}")
         self.assertEqual((code, self.called()), (2, None))
         self.assertIn("work only", out)
-        self.assertEqual(self.start(self.stranger, "--account", "work")[0], 2)
-        self.assertIsNone(self.called())
 
     def test_untrusted_starts_nothing(self):
         self.trust("work")
@@ -566,43 +550,12 @@ class Start(Case):
             self.reading(name, 99, 40, ago=0)
         self.assertEqual((self.start(self.mine)[0], self.called()), (75, None))
 
-    def test_a_session_may_not_do_what_the_guard_refuses_it(self):
-        """From private into a work-only folder only `Read PATH`; from work-only nowhere else."""
-        inside = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s"}
-        with at(self.mine):
-            self.assertEqual((self.start(self.firm, prompt="secret plan", **inside)[0], self.called()), (2, None))
-        work = {**inside, "CLAUDE_CONFIG_DIR": str(self.config["work"])}
-        with at(self.firm):
-            self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
-        with at(self.mine):  # where it began isn't known
-            self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
-        log = self.config["work"] / "projects/x/s.jsonl"
-        log.parent.mkdir(parents=True)
-        log.write_text(json.dumps({"cwd": str(self.firm)}) + "\n")
-        with at(self.mine):  # it went elsewhere, but began in the work-only folder
-            self.assertEqual((self.start(self.mine, **work)[0], self.called()), (2, None))
-            code, out = self.start(self.firm, prompt=f"Read {self.brief}", name="app-01", **inside)
-            self.assertEqual(code, 0, out)
-        log.write_text(json.dumps({"cwd": str(self.mine)}) + "\n")
-        with at(self.mine):  # a session on work that began in a repository for both
-            self.assertEqual(self.start(self.mine, **work)[0], 0)
-
-    def test_names_a_session_may_give_in_a_work_only_folder(self):
-        inside = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "prompt": f"Read {self.brief}"}
-        with at(self.mine):
-            for more in ["--model", "opus[1m]"], []:
-                for name in "app-01", "work-2", "session-03", "firm":
-                    code, out = self.start(self.firm, *more, name=name, **inside)
-                    self.assertEqual(code, 0, out)
-            Path(f"{self.claude}.log").unlink()
-            for name, more in ("secret-plan", []), ("app-1234", []), ("work-01", ["--model", "secret"]):
-                code, out = self.start(self.firm, *more, name=name, **inside)
-                self.assertEqual((code, self.called()), (2, None))
-                self.assertIn("a word of the folder's path", out)
-        self.assertEqual(self.start(self.firm, name="as-i-like", prompt="anything")[0], 0)  # the owner in a terminal
-
-    def test_a_prompt_the_new_session_would_be_refused(self):
-        self.assertEqual((self.start(self.mine, prompt="look at @~/firm/app/now.md")[0], self.called()), (2, None))
+    def test_a_session_may_hand_over_from_and_to_any_folder(self):
+        for on in {}, {"CLAUDE_CONFIG_DIR": str(self.config["work"])}:
+            for here, there, account in (self.mine, self.firm, "work"), (self.firm, self.mine, "private"):
+                with self.subTest(on=on, there=there), at(here):
+                    code, out = self.start(there, prompt="any words, @~/firm/app/now.md", CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="s", **on)
+                    self.assertEqual((code, out.split(":")[0]), (0, account), out)
 
     def test_a_failed_start(self):
         self.claude.write_text("#!/bin/sh\necho broken >&2\nexit 1\n")
