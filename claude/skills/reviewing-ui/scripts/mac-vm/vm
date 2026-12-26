@@ -1,0 +1,32 @@
+#!/bin/zsh
+# A macOS VM for driving Mac apps; ../../mac-vm.md says how to use it
+set -u
+name=macos-ui image=ghcr.io/cirruslabs/macos-golden-gate-base:latest
+here=${0:A:h} work=${MAC_VM_WORK:-$HOME/.cache/mac-vm}
+mkdir -p $work/share $work/shots
+
+guest(){ local n=$1; shift; perl -e 'alarm shift; exec @ARGV' $n tart exec $name zsh -c "S='/Volumes/My Shared Files/share'; $*"; }
+
+case ${1:-} in
+  start) # blocks until `stop`
+    cp $here/{drive.swift,guest.zsh,setup.zsh} $work/share/
+    if ! tart list --source local --quiet | grep -qx $name; then
+      tart clone $image $name && tart set $name --display 1600x1000 || exit
+    fi
+    exec tart run $name --no-graphics --no-audio --no-clipboard --dir="share:$work/share:ro" ;;
+  setup) # waits for the guest, then settings and driver
+    for i in {1..40}; do guest 5 true 2>/dev/null && break; (( i == 40 )) && { echo "guest doesn't answer" >&2; exit 1; }; sleep 2; done
+    guest 90 '. "$S/setup.zsh"' ;;
+  run) shift; guest "$@" ;;
+  batch) # batch <file.zsh> <bundle id> [columns]
+    cp $2 $work/share/batch.zsh
+    guest ${T:-75} "rm -f /tmp/s-*.png(N); B=$3; . \"\$S/guest.zsh\"; . \"\$S/batch.zsh\"" 2>&1
+    names=(${(f)"$(guest 8 'cd /tmp; setopt null_glob; f=(s-*.png(Om)); (( $#f )) && print -l ${f%.png}')"})
+    (( $#names )) || exit 0
+    guest 20 'cd /tmp; tar cf - s-*.png' | tar -C $work/shots -xf -
+    uv run --quiet --no-project --with pillow python $here/sheet.py $work/shots ${2:t:r}-sheet ${4:-2} $names
+    echo "$work/shots/${2:t:r}-sheet.png" ;;
+  stop) exec tart stop $name ;;
+  delete) tart stop $name 2>/dev/null; exec tart delete $name ;;
+  *) echo "usage: vm start | setup | run <seconds> <command> | batch <file> <bundle id> [columns] | stop | delete" >&2; exit 2 ;;
+esac
