@@ -9,6 +9,8 @@ You built up knowledge of the app while finding its screens, so you can no longe
 
 **Guides:** `~/Developer/ui-style-guides`; read its `README.md` and `catalog.md` first. If its `text/` is missing, stop and say so: it isn't in git, so it has to be copied from another Mac. Never cite a guide from memory.
 
+**Mac-assed:** when the user asks whether a Mac app is Mac-assed, Mac-like or a good Mac citizen, read `mac-assed.md`: run its checks in step 4, and add its section to the report.
+
 Leave the app's code alone. Commit, push or open issues only when asked. Keep working files outside the app's repository.
 
 ## Steps
