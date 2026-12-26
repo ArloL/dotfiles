@@ -28,7 +28,7 @@ class Case(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
         self.time, self.idle, self.free, self.env = T0, 9999, 12, {}
-        for name, value in {"FOLDER": self.home / "state", "STATE": self.home / "state/state.json", "CONFIG": self.home / "none.json",
+        for name, value in {"FOLDER": self.home / "state", "STATE": self.home / "state/state.json", "CONFIG": self.home / "none.json", "LIST": self.home / "list",
                             "now": lambda: self.time, "owner_idle": lambda: self.idle, "free_memory": lambda: self.free}.items():
             patch = mock.patch.object(lease, name, value)
             patch.start()
@@ -562,6 +562,196 @@ class Order(Case):
             code, out = self.take("b", "xcode", "--wait")
         self.assertEqual(code, 0)
         self.assertIn("waiting up to 15m\n", out)
+
+
+GUARD = """
+import os
+from pathlib import Path
+class Refused(Exception):
+    pass
+class List:
+    def __init__(self, path, home):
+        self.folder = Path(path).read_text().strip()
+        if not self.folder:
+            raise Refused("broken")
+class Folders:
+    def __init__(self, names, home, temps):
+        self.names = names
+    def of(self, path):
+        return ("work" if path.startswith(self.names.folder) else "unnamed" if "unnamed" in path else "either"), path, None
+"""
+
+
+class WorkOnly(Case):
+    """a's session is for a work-only repository, b's and c's are not; a and c are on the work account."""
+    SECRETS = ("name-a", "why-a", "secret-task", "secret-repo", "waits")
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "guard.py").write_text(GUARD)
+        lease.LIST.write_text(str(self.home / "secret-repo"))
+        for name, value in {"GUARD": self.home / "guard.py", "WORK_ACCOUNT": self.home / "account-a"}.items():
+            patch = mock.patch.object(lease, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        lease.guard_folders.cache_clear()
+        self.addCleanup(lease.guard_folders.cache_clear)
+        self.started_in("a", self.home / "secret-repo/x")
+        self.started_in("b", self.home / "other")
+
+    def started_in(self, name, folder, now=None):
+        entry = next(Path(self.env[name]["CLAUDE_CONFIG_DIR"], "sessions").glob("*.json"))
+        entry.write_text(json.dumps({**json.loads(entry.read_text()), "cwd": str(now or folder)}))
+        Path(self.env[name]["CLAUDE_CONFIG_DIR"], f"projects/p/id-{name}.jsonl").write_text(
+            json.dumps({"type": "mode"}) + "\n" + json.dumps({"cwd": str(folder)}) + "\n")
+
+    def raw(self):
+        """The state as a `lease` from before this rule writes it."""
+        with mock.patch.object(lease, "GUARD", self.home / "none.py"):
+            lease.guard_folders.cache_clear()
+            self.take("a", "xcode", "--worker", "secret-task")
+            self.run_as("a", "ask", "xcode", "--why", "why-a")
+            self.queue("a", {"simulator": 1})
+        lease.guard_folders.cache_clear()
+        self.assertIn("why-a", lease.STATE.read_text())
+
+    def assert_hidden(self, *texts):
+        for text in (*texts, lease.STATE.read_text()):
+            for secret in self.SECRETS:
+                self.assertNotIn(secret, text)
+
+    def test_holder(self):
+        code, out = self.take("a", "xcode", "--worker", "secret-task")
+        self.assertEqual(code, 0)
+        busy = self.take("b", "xcode")
+        self.assertEqual(busy[0], 75)
+        for text in ("held by work session (id-a)", "about 20m left", "to ask the holder: lease ask xcode"):
+            self.assertIn(text, busy[1])
+        self.assert_hidden(busy[1], self.run_as("b", "status")[1], self.run_as("b", "status", "--json")[1])
+
+    def test_queue_and_requests(self):
+        self.take("b", "xcode")
+        self.run_as("a", "ask", "xcode", "--worker", "secret-task", "--why", "why-a")
+        self.queue("a", {"xcode": 1})
+        out = self.run_as("b", "extend", "--for", "1m")[1]
+        self.assertIn("request: work session (id-a) worker", out)
+        self.assertIn("waiting: work session (id-a) wants xcode for 10m", out)
+        self.assert_hidden(out, self.run_as("b", "status")[1], self.run_as("b", "status", "--json")[1])
+
+    def test_never_written(self):
+        """Read right after each command, before another could tidy it."""
+        self.take("b", "xcode")
+        self.take("a", "simulator", "--worker", "secret-task")
+        self.assert_hidden()
+        self.run_as("a", "ask", "xcode", "--worker", "secret-task", "--why", "why-a")
+        self.assert_hidden()
+        self.assertEqual(self.state()["requests"][0]["by"]["name"], "work session")
+        seen = []
+
+        def look(_):
+            seen.append(lease.STATE.read_text())
+            self.time += MINUTE
+
+        with mock.patch.object(lease.time, "sleep", look), mock.patch.object(lease.time, "monotonic", lambda: self.time):
+            self.assertEqual(self.take("a", "xcode", "--worker", "secret-task", "--wait", "90s")[0], 75)
+        self.assertIn("work session", json.dumps(json.loads(seen[0])["queue"]))
+        self.assert_hidden(seen[0])
+
+    def test_taken_over_and_freed(self):
+        self.take("a", "xcode", "simulator")
+        self.time += 60 * MINUTE
+        out = self.take("b", "xcode")[1]
+        self.assertIn("taken over, was held by work session", out)
+        self.end("a")
+        freed = self.run_as("b", "status")[1]
+        self.assertIn("simulator: freed, the session of work session (id-a)", freed)
+        self.assert_hidden(out, freed)
+
+    def test_request_reaches_it(self):
+        self.take("a", "xcode")
+        out = self.run_as("b", "ask", "xcode", "--why", "urgent")[1]
+        self.assertIn("held by work session", out)
+        self.assertIn("request: name-b (id-b) asks for xcode: urgent", self.run_as("a", "extend", "--for", "1m")[1])
+        self.assert_hidden(out)
+
+    def test_its_workers_stay_apart(self):
+        self.assertEqual(self.take("a", "xcode", "--worker", "secret-task")[0], 0)
+        self.assertIn("already as --worker", self.take("a", "xcode", "--worker", "secret-task")[1])
+        self.assertEqual(self.take("a", "xcode", "--worker", "two")[0], 75)
+        self.assertEqual(self.run_as("a", "release", "--worker", "two")[0], 0)
+        self.assertEqual(len(self.state()["leases"]), 1)
+        self.assertEqual(self.run_as("a", "extend", "--worker", "secret-task", "--for", "5m")[0], 0)
+        shown = self.state()["leases"][0]["worker"]
+        self.assertEqual(self.run_as("a", "extend", "--worker", shown, "--for", "5m")[0], 0)
+        self.run_as("a", "release", "--worker", "secret-task")
+        self.assertEqual(self.state()["leases"], [])
+
+    def test_state_of_an_older_lease(self):
+        self.raw()
+        self.assert_hidden(self.run_as("b", "status")[1])
+        self.run_as("a", "release", "--worker", "secret-task")
+        self.assertEqual(self.state()["leases"], [])
+
+    def test_older_lease_whose_session_is_gone(self):
+        self.raw()
+        self.end("a")
+        for f in Path(self.env["a"]["CLAUDE_CONFIG_DIR"], "sessions").glob("*.json"):
+            f.unlink()
+        self.assert_hidden(self.run_as("b", "status")[1])
+
+    def test_others_are_shown(self):
+        self.take("b", "xcode", "--worker", "one")
+        self.take("c", "simulator")
+        out = self.run_as("a", "status")[1]
+        for text in ("name-b (id-b) worker one: why-b", "name-c (id-c): why-c"):
+            self.assertIn(text, out)
+
+    def test_by_its_first_or_its_present_folder(self):
+        for first, now in (("secret-repo/x", "other"), ("other", "secret-repo/x")):
+            with self.subTest(first=first):
+                self.started_in("a", self.home / first, self.home / now)
+                self.take("a", "xcode")
+                self.assert_hidden(self.run_as("b", "status")[1])
+                self.run_as("a", "release")
+
+    def test_not_known_on_the_work_account(self):
+        def unnamed():
+            self.started_in("a", self.home / "unnamed")
+
+        def nothing_noted():
+            next(Path(self.env["a"]["CLAUDE_CONFIG_DIR"]).glob("projects/p/*.jsonl")).unlink()
+            entry = next(Path(self.env["a"]["CLAUDE_CONFIG_DIR"], "sessions").glob("*.json"))
+            entry.write_text(json.dumps({**json.loads(entry.read_text()), "cwd": None}))
+
+        def broken_list():
+            self.started_in("a", self.home / "other")
+            lease.LIST.write_text("")
+
+        def broken_guard():
+            lease.GUARD.write_text("nonsense nonsense")
+
+        for change in (unnamed, nothing_noted, broken_list, broken_guard):
+            with self.subTest(change=change.__name__):
+                change()
+                lease.guard_folders.cache_clear()
+                self.assertEqual(self.take("a", "xcode")[0], 0)
+                self.assertEqual(self.take("b", "simulator")[0], 0)
+                out = self.run_as("b", "status")[1]
+                self.assertIn("name-b (id-b): why-b", out)
+                self.assert_hidden(out)
+                self.run_as("a", "release")
+                self.run_as("b", "release")
+
+    def test_as_before_without_guard_or_list(self):
+        for missing in (lease.GUARD, lease.LIST):
+            with self.subTest(missing=missing.name):
+                text = missing.read_text()
+                missing.unlink()
+                lease.guard_folders.cache_clear()
+                self.take("a", "xcode", "--worker", "one")
+                self.assertIn("name-a (id-a) worker one: why-a", self.run_as("b", "status")[1])
+                self.run_as("a", "release", "--worker", "one")
+                missing.write_text(text)
 
 
 class Owner(Case):

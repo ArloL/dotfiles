@@ -6,8 +6,12 @@ quiet for 10 minutes and someone else wants it. Exit codes: 0 done, 75 busy, 2 e
 import argparse
 import contextlib
 import fcntl
+import functools
+import hashlib
+import importlib.util
 import json
 import os
+import pwd
 import re
 import shlex
 import subprocess
@@ -20,6 +24,11 @@ HOME = Path.home()
 FOLDER = Path(os.environ.get("LEASE_STATE") or HOME / ".local/state/lease")
 CONFIG = Path(os.environ.get("LEASE_CONFIG") or HOME / ".config/lease.json")
 STATE = FOLDER / "state.json"
+ACCOUNTS_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)  # as the guard: $HOME can be changed
+GUARD = Path(__file__).resolve().parent.parent / "config/claude/account_guard.py"
+LIST = ACCOUNTS_HOME / ".local/share/claude-accounts/list"
+WORK_ACCOUNT = ACCOUNTS_HOME / ".claude-work"
+HIDDEN = {"name": "work session", "why": "reason not shown"}
 BUSY = 75  # EX_TEMPFAIL, as lockf
 DEFAULTS = {
     "resources": {"screen": 1, "xcode": 1, "simulator": 1, "memory": "10G"},  # a number of holders, or an amount
@@ -160,7 +169,7 @@ def same_session(a, b):
 
 
 def same_holder(a, b):
-    return same_session(a, b) and a["worker"] == b["worker"]
+    return same_session(a, b) and (a["worker"] == b["worker"] or alias(a["worker"]) == alias(b["worker"]))
 
 
 def refresh(who):
@@ -177,6 +186,7 @@ def refresh(who):
                     who.update(pid=pid, start=noted)
     if alive:
         who["name"] = sessions.get(who["pid"], {}).get("name") or who["name"]
+    hide(who)
     return alive
 
 
@@ -190,6 +200,62 @@ def last_active(who):
                 with contextlib.suppress(OSError):
                     times.append(f.stat().st_mtime)
     return max(times, default=None)
+
+
+# --- work-only sessions: both accounts read the state, so what theirs do is never written there ---
+
+@functools.cache
+def guard_folders():
+    """The guard's classes of folders, None without the guard or its list."""
+    if not (GUARD.exists() and LIST.exists()):
+        return None
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("account_guard", GUARD)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    temps = getattr(guard, "TEMPS", ["/tmp", "/var/tmp", "/var/folders"])
+    return guard.Folders(guard.List(str(LIST), str(ACCOUNTS_HOME)), str(ACCOUNTS_HOME), temps)
+
+
+def folders_of(who):
+    """The folder a session began in and the one it is in now, as far as noted."""
+    found = {registered(who["config_dir"]).get(who["pid"], {}).get("cwd")}
+    for log in Path(who["config_dir"], "projects").glob(f"*/{who['session']}.jsonl"):
+        with contextlib.suppress(OSError, ValueError), open(log, errors="replace") as file:
+            first = re.search(r'"cwd":\s*("(?:[^"\\]|\\.)*")', file.read(1 << 16))
+            found.add(first and json.loads(first[1]))
+    return found - {None}
+
+
+def work_only(who):
+    """Whether the session was started for a work-only repository; if that can't be told, whether it is on the work account."""
+    on_work = os.path.realpath(who["config_dir"]) == os.path.realpath(WORK_ACCOUNT)
+    try:
+        folders = guard_folders()
+        if not folders:
+            return False
+        kinds = {folders.of(f)[0] for f in folders_of(who)}
+    except Exception:  # guard or list broken: that is the guard's to say
+        return on_work
+    return "work" in kinds or on_work and not (kinds and kinds <= {"either", "ordinary"})
+
+
+def alias(worker):
+    """Tells the workers of a work-only session apart without their names; --worker takes either."""
+    return worker if not worker or re.fullmatch(r"w-[0-9a-f]{8}", worker) else "w-" + hashlib.sha256(worker.encode()).hexdigest()[:8]
+
+
+def hide(entry):
+    """A session, lease or waiter, without what a work-only session does."""
+    if work_only(entry):
+        entry.update({k: v for k, v in HIDDEN.items() if k in entry}, worker=alias(entry["worker"]))
+    return entry
+
+
+def hide_request(r):
+    if r["by"] and hide(r["by"])["name"] == HIDDEN["name"]:
+        r["why"] = HIDDEN["why"]
+    return r
 
 
 # --- the Mac ---
@@ -274,7 +340,7 @@ def tidy(state):
     state["leases"] = [x for x in state["leases"] if x not in gone]
     state["queue"] = [x for x in state["queue"] if runs(x["waiter"], x["waiter_start"]) and refresh(x)]
     held = {x["resource"] for x in state["leases"]}
-    state["requests"] = [x for x in state["requests"] if x["resource"] in held and (not x["by"] or refresh(x["by"]))]
+    state["requests"] = [x for x in state["requests"] if x["resource"] in held and (not x["by"] or refresh(x["by"]) and hide_request(x))]
     if state["away_until"] and seconds(state["away_until"]) <= now():
         state["away_until"] = None
     return [f"{x['resource']}: freed, the session of {title(x)} is gone" for x in gone]
@@ -483,16 +549,16 @@ def take_or_wait(a, config):
                 state["requests"] = [r for r in state["requests"] if r["resource"] not in {x["resource"] for x in stale}
                                      and not (r["resource"] in needs and r["by"] and same_holder(r["by"], me))]
                 for name, amount in needs.items():
-                    lease = {"resource": name, "amount": amount, **me, "why": a.why, "since": stamp(now()),
-                             "until": stamp(now() + length)}
+                    lease = hide({"resource": name, "amount": amount, **me, "why": a.why, "since": stamp(now()),
+                                  "until": stamp(now() + length)})
                     state["leases"].append(lease)
                     print(f"TAKEN {name}{size(lease, config)} until {lease['until'][11:16]}, for {title(me)}")
                 print_requests(state, me)
             elif left <= 0:
                 state["queue"] = others
             elif first:
-                state["queue"].append({**me, "waiter": os.getpid(), "waiter_start": my_start, "needs": needs,
-                                       "for": length, "why": a.why, "macos": a.macos, "since": stamp(now())})
+                state["queue"].append(hide({**me, "waiter": os.getpid(), "waiter_start": my_start, "needs": needs,
+                                            "for": length, "why": a.why, "macos": a.macos, "since": stamp(now())}))
             else:
                 for w in state["queue"]:
                     if w["waiter"] == os.getpid():
@@ -526,7 +592,7 @@ def pick(state, me, names, config):
     if missing:
         print(f"no lease of {title(me)} on {', '.join(sorted(missing))}")
         for x in state["leases"]:
-            if same_session(x, me) and x["worker"] != me["worker"]:
+            if same_session(x, me) and not same_holder(x, me):
                 print(f"  this session has {x['resource']} as --worker {x['worker']}" if x["worker"] else f"  this session has {x['resource']} without --worker")
             elif x["resource"] in missing:
                 print(f"  {x['resource']}: {describe(x, config)}")
@@ -566,7 +632,7 @@ def ask(a, config):
             print(f"{a.name}: nobody holds it, nothing to ask")
             return 0
         state["requests"] = [r for r in state["requests"] if r["resource"] != a.name or (r["by"] or {}).get("session") != (me or {}).get("session")]
-        state["requests"].append({"resource": a.name, "by": me, "why": a.why, "macos": a.macos, "since": stamp(now())})
+        state["requests"].append(hide_request({"resource": a.name, "by": me, "why": a.why, "macos": a.macos, "since": stamp(now())}))
         for x in holders:
             print(f"{a.name}: {describe(x, config)}")
         print("noted; the holder sees it at its next `lease` command, so message it too if you can")
