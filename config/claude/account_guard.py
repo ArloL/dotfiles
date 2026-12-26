@@ -102,7 +102,7 @@ class List:
             with open(path, encoding="utf-8") as file:
                 lines = file.read().splitlines()
         except (OSError, UnicodeDecodeError) as error:
-            raise Refused(f"the list {path} can't be read ({type(error).__name__}). Restore it; until then nothing runs.")
+            raise Refused(f"the list {path} can't be read ({type(error).__name__}). Tell the user; until it is back nothing runs.")
         for number, line in enumerate(lines, 1):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -116,9 +116,9 @@ class List:
             elif match and match[2] == "owner" and match[1] != "neither" and re.fullmatch(r"[\w-]+(\.[\w-]+)+(/[\w.-]+)*", value):
                 self.owners[match[1]].append(value.casefold())
             else:
-                raise Refused(f"line {number} of the list {path} is broken. Mend it; until then nothing runs.")
+                raise Refused(f"line {number} of the list {path} is broken. Tell the user; until it is mended nothing runs.")
         if not self.folders["work-only"] and not self.owners["work-only"]:
-            raise Refused(f"the list {path} names nothing work-only. Restore it; until then nothing runs.")
+            raise Refused(f"the list {path} names nothing work-only. Tell the user; until it is back nothing runs.")
         names = [re.escape(owner.partition("/")[2] or owner) for owner in self.owners["work-only"]]
         self.owner_word = re.compile(r"(?<![\w.-])(?:" + "|".join(names) + r")(?![\w-])", re.I) if names else None
 
@@ -131,9 +131,10 @@ class List:
     def names_url(self, text):
         """A URL, or host/path or host:path, with a work-only host or owner in it."""
         text = text.replace("%2F", "/").replace("%2f", "/")
-        for match in re.finditer(r"(?:[\w.+-]+@)?((?:[\w-]+\.)+[a-z][\w-]*)(?::\d+)?([/:][^\s'\"<>`]*)?", text, re.I):
+        # The look behind keeps it linear: 40 KB of hex took 6 s when every letter could begin a host.
+        for match in re.finditer(r"(?<![\w-])(?<![\w-]\.)((?:[\w-]+\.)+[a-z][\w-]*)(?::\d+)?([/:][^\s'\"<>`]*)?", text, re.I):
             host = match[1].casefold()
-            if not match[2] and "://" not in text[max(0, match.start() - 3):match.start()] and "@" not in match[0]:
+            if not match[2] and not text[max(0, match.start() - 3):match.start()].endswith(("://", "@")):
                 continue
             parts = re.split(r"[/:?&=+#]", (match[2] or "").casefold())
             for entry in self.owners["work-only"]:
@@ -538,7 +539,7 @@ class Session:
             mode = "use" if name == "Read" else "write"
             for key in "file_path", "notebook_path":
                 if given.get(key):
-                    self.path(given[key], mode)
+                    self.path(str(given[key]), mode)
             return
         if name in ("Glob", "Grep"):
             path = given.get("path") or self.cwd
@@ -851,7 +852,8 @@ class Parser:
             while True:
                 if self.at >= len(self.text):
                     break
-                line, _, _ = self.text[self.at:].partition("\n")
+                end = self.text.find("\n", self.at)
+                line = self.text[self.at:end if end >= 0 else len(self.text)]
                 self.at += len(line) + 1
                 if (line.lstrip("\t") if indented else line) == stop:
                     break
@@ -993,10 +995,15 @@ def fill(word, stands, value):
 
 
 def braces(text):
-    match = re.search(r"\{([^{}]*,[^{}]*)\}", text)
-    if not match:
-        return [text]
-    return [w for part in match[1].split(",")[:50] for w in braces(text[:match.start()] + part + text[match.end():])][:200]
+    words, done = [text], []
+    while words:
+        text = words.pop(0)
+        match = next((m for m in re.finditer(r"\{([^{}]*)\}", text) if "," in m[1]), None)
+        if match and len(words) + len(done) < 200:
+            words[:0] = [text[:match.start()] + part + text[match.end():] for part in match[1].split(",")[:50]]
+        else:
+            done.append(text)
+    return done
 
 
 LEAVES_OUT = {**dict.fromkeys(("grep", "egrep", "fgrep", "ggrep", "zgrep"), ("--exclude-dir",)), "rg": ("-g", "--glob"),
@@ -1186,7 +1193,7 @@ class Shell:
         return [w for word in words for w in braces(word)]
 
     def path(self, path, mode="use", depth=None, cwd=None):
-        path = plain(path)
+        path = plain(path).partition("\0")[0]
         cwd = cwd or self.cwd
         if not path or "\n" in path or len(path) > 1000:
             return
@@ -1269,7 +1276,7 @@ class Shell:
                 if match:
                     values = self.assign(match[1], match[2], array)
                     if match[1] == "CLAUDE_CONFIG_DIR":
-                        self.config = values[0]
+                        self.config = (values or [UNKNOWN])[0]
             return
         config = self.config
         while raw:
@@ -1279,7 +1286,7 @@ class Shell:
             before = self.vars.get(match[1])
             values = self.assign(match[1], match[2], raw[0][1])
             if match[1] == "CLAUDE_CONFIG_DIR":
-                config = values[0]
+                config = (values or [UNKNOWN])[0]
             raw.pop(0)
             if raw and not ASSIGNMENT.fullmatch(raw[0][0]) and before is not None:
                 self.vars[match[1]] = before
@@ -1473,11 +1480,21 @@ class Shell:
 
 # --- the hook ------------------------------------------------------------------------------
 
+def clean(value):
+    """Without what no file name can hold: NUL and half a surrogate pair."""
+    if isinstance(value, str):
+        return re.sub("[\ud800-\udfff\0]", "\ufffd", value)
+    if isinstance(value, dict):
+        return {clean(k): clean(v) for k, v in value.items()}
+    return [clean(v) for v in value] if isinstance(value, list) else value
+
+
 def judge(event, env, list_path, home, temps=TEMPS):
     """None if the event may go on, else why not."""
     if not os.path.lexists(list_path) and not os.path.lexists(home + "/.claude-work"):
         return None  # a machine with one account: nothing to separate
     try:
+        event = clean(event)
         session = Session(event, env, List(list_path, home), home, temps)
         if event.get("hook_event_name") in ("PreToolUse", "PreSkillShellCommand"):
             session.tool(event.get("tool_name") or "", event.get("tool_input") or {})
@@ -1504,8 +1521,8 @@ def main(args):
     except Slow:
         answer = "no answer in time, this Mac is busy. Nothing is wrong with the call: try it again."
     except Exception as error:
-        answer = (f"it broke ({type(error).__name__}: {str(error)[:200]}), so nothing is let through. "
-                  f"Mend {os.path.abspath(__file__)}.")
+        answer = (f"it broke ({type(error).__name__}: {str(error)[:200]}), so this wasn't let through. "
+                  f"Tell the user, and don't change {os.path.abspath(__file__)} or its settings.")
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
     if answer is None:

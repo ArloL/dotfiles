@@ -81,7 +81,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
+            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Tell the user to update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
             "timeout": 60,
             "onFailure": "block"
           }
@@ -93,7 +93,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
+            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Tell the user to update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
             "timeout": 60,
             "onFailure": "block"
           }
@@ -105,7 +105,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
+            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Tell the user to update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
             "timeout": 60,
             "onFailure": "block"
           }
@@ -117,7 +117,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
+            "command": "s=~/.config/claude/account_guard.py; p=/opt/homebrew/bin/python3; [ -x $p ] || p=/usr/bin/python3; [ -x $p ] || p=$(command -v python3); [ -e $s ] && [ -n \"$p\" ] || { h=$(eval echo ~$(id -un)); [ -e $h/.claude-work ] || [ -e $h/.local/share/claude-accounts/list ] || exit 0; echo 'account-guard: its script or python3 is missing, so nothing is let through. Tell the user to update ~/.dotfiles or install Python.' >&2; exit 2; }; exec $p -I -S $s",
             "timeout": 60,
             "onFailure": "block"
           }
