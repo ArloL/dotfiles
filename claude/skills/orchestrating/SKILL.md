@@ -71,17 +71,17 @@ For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr 
 
 ## Handing over to a successor
 1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, and how to go on waiting for it.
-2. Start it from the project's checkout, named after the direction, with the next number (its first session is NAME-01):
+2. Start it for the project's checkout, named after the direction, with the next number (its first session is NAME-01):
 
 ```bash
-claude --bg --model claude-opus-5-6 \
-  --name NAME-NN -- "PROMPT"
+claude-account start CHECKOUT --name NAME-NN \
+  --model claude-opus-5-6 -- "PROMPT"
 ```
 
-   Where `claude-account` exists, `claude-account start CHECKOUT --name NAME-NN --model claude-opus-5-6 -- "PROMPT"` instead: it picks the account and says why; if trust is missing somewhere, tell the person, once. Never resume a transcript on the other account.
+   It picks the account and says why. Only where `claude-account` doesn't exist, from the checkout: `claude --bg --model claude-opus-5-6 --name NAME-NN -- "PROMPT"`. If trust is missing somewhere, tell the person, once. Never resume a transcript on the other account.
 
-   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then commit \"NAME-NN has taken over\" there and look at the log: if \"YOURS goes on without NAME-NN\" came first, delete your wake-ups and stop." After a closed cycle: "and start cycle NN+1" instead of "take over cycle NN". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
-3. Wait in the background for that commit, as `SendMessage` and `ListAgents` don't reach the other account; only then delete your wake-ups. None after 5 minutes, or nothing started: commit "YOURS goes on without NAME-NN" and look at the log: if the successor's came first, it counts; else tell the person, and go on or wait for the reset. The next try takes the next number. From here on only the successor writes the log and starts work.
+   PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then commit \"NAME-NN has taken over\" there and look at git log --reverse -9: if \"YOURS goes on without NAME-NN\" came first, delete your wake-ups and stop; else carry on with the next step in now.md." After a closed cycle it begins: "Use the skill orchestrating. You take over from the session named \"YOURS\" and start cycle NN+1;". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
+3. Wait in the background for that commit, as `SendMessage` and `ListAgents` don't reach the other account; only then delete your wake-ups. None after 5 minutes, or nothing started: commit "YOURS goes on without NAME-NN" and look at `git log --reverse -9`: if the successor's came first, it counts; else tell the person, and go on or wait for the reset. The next try takes the next number. From here on only the successor writes the log and starts work.
 4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end, or from 95 % stopped as above once that commit is there: pass each report on by `SendMessage`, to the other account by a commit in the direction's folder, then stop your watcher and yourself.
 
 ## Closing a cycle
