@@ -1,5 +1,6 @@
 """Made-up accounts, lists, usage and sessions; `claude` is a stand-in that notes how it was called."""
 import contextlib
+import gzip
 import importlib.machinery
 import importlib.util
 import io
@@ -8,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,8 +29,12 @@ either folder ~/mine
 neither folder ~/closed
 """
 STAND_IN = """#!/bin/sh
-{ pwd; for a; do printf 'arg:%s\\n' "$a"; done; env | sed 's/^/env:/'; } > "$0.log"
-echo "backgrounded 1234abcd"
+{ pwd; for a; do printf 'arg:%s\\n' "$a"; done; echo "stdin:$(cat)"; env | sed 's/^/env:/'; } > "$0.log"
+id=$(printf %08x $$)
+job="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jobs/$id"
+mkdir -p "$job"
+echo "{\\"name\\": \\"$3\\"}" > "$job/state.json"
+echo "backgrounded $id"
 """
 
 
@@ -47,15 +53,30 @@ class Case(unittest.TestCase):
         self.list = listed
         self.mine, self.firm = self.repository("mine"), self.repository("firm/app")
         self.stranger = self.repository("stranger", "https://github.com/nobody/thing.git")
-        (self.home / "stand-in").mkdir()
-        self.claude = self.home / "stand-in/claude"
+        (self.home / "bin").mkdir()
+        self.claude = self.home / "bin/claude"
         self.claude.write_text(STAND_IN)
         self.claude.chmod(0o755)
-        self.env = {"PATH": f"{self.home}/stand-in:/usr/bin:/bin", "HOME": str(self.home)}
-        for name, value in {"HOME": str(self.home), "now": lambda: self.time}.items():
+        self.env = {"PATH": f"{self.home}/bin:/usr/bin:/bin", "HOME": str(self.home)}
+        for name, value in {"HOME": str(self.home), "now": lambda: self.time, "PATIENCE": 0.3}.items():
             patch = mock.patch.object(account, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+        self.trust("private", self.mine)
+        self.trust("work", self.mine, self.firm)
+
+    def trust(self, on, *folders, value=True):
+        file = self.home / (".claude.json" if on == "private" else ".claude-work/.claude.json")
+        file.write_text(json.dumps({"projects": {str(f): {"hasTrustDialogAccepted": value} for f in folders}}))
+
+    def worktree(self, of, name):
+        folder, gitdir = self.home / name, of / ".git/worktrees" / name
+        gitdir.mkdir(parents=True)
+        folder.mkdir()
+        (folder / ".git").write_text(f"gitdir: {gitdir}\n")
+        (gitdir / "commondir").write_text("../..\n")
+        return folder
 
     def repository(self, name, remote=None):
         folder = self.home / name
@@ -78,8 +99,8 @@ class Case(unittest.TestCase):
             code = account.main()
         return code, out.getvalue(), err.getvalue()
 
-    def pick(self, folder, *args):
-        code, out, _ = self.run_it("pick", folder, "--json", *args)
+    def pick(self, folder, *args, **env):
+        code, out, _ = self.run_it("pick", folder, "--json", *args, **env)
         return code, json.loads(out)
 
 
@@ -102,7 +123,7 @@ class Pick(Case):
         self.reading("work", 10, 90)
         self.assertEqual(self.pick(self.mine)[1]["account"], "private")
         self.time += 1
-        self.reading("private", 81, 10, ago=0)
+        self.reading("private", 80.5, 10, ago=0)
         self.assertEqual(self.pick(self.mine)[1]["account"], "work")
 
     def test_a_used_up_week_is_no_room(self):
@@ -115,6 +136,7 @@ class Pick(Case):
         self.reading("work", 50, 90)
         self.assertEqual(self.pick(self.firm)[1]["account"], "work")
         clone = self.repository("elsewhere", "git@github.com:firm/other.git")
+        self.trust("work", clone)
         self.assertEqual(self.pick(clone)[1]["account"], "work")
 
     def test_work_only_waits_for_work(self):
@@ -192,6 +214,66 @@ class Pick(Case):
         for name in "private", "work":
             self.assertEqual(self.pick(self.mine, "--account", name)[1]["account"], name)
 
+    def test_an_untrusted_account_is_passed_over(self):
+        self.reading("private", 10, 90)
+        self.reading("work", 10, 10)
+        self.assertEqual(self.pick(self.mine)[1]["trust_missing"], {})
+        self.trust("work", self.firm)
+        code, answer = self.pick(self.mine)
+        self.assertEqual((code, answer["account"]), (0, "private"))
+        command = "cd ~/mine && CLAUDE_CONFIG_DIR=~/.claude-work claude"
+        self.assertEqual(answer["trust_missing"], {"work": command})
+        for text in "trust", "only the owner", command:
+            self.assertIn(text, answer["why"])
+
+    def test_an_untrusted_account_that_was_asked_for_or_is_the_only_one(self):
+        self.reading("private", 10, 90)
+        self.reading("work", 10, 10)
+        self.trust("work")
+        for folder, args in (self.mine, ["--account", "work"]), (self.firm, []):
+            code, answer = self.pick(folder, *args)
+            self.assertEqual((code, answer["account"], list(answer["trust_missing"])), (2, None, ["work"]))
+        self.trust("private")
+        self.assertEqual(list(self.pick(self.mine)[1]["trust_missing"]), ["private", "work"])
+
+    def test_with_the_trusted_one_used_up_it_waits(self):
+        self.reading("private", 99, 10)
+        self.reading("work", 0, 0)
+        self.trust("work")
+        code, answer = self.pick(self.mine)
+        self.assertEqual((code, answer["wait_for"], list(answer["trust_missing"])), (75, "private", ["work"]))
+
+    def test_trust_is_that_of_the_main_repository(self):
+        self.reading("private", 0, 0)
+        (self.mine / "part").mkdir()
+        beside = self.worktree(self.mine, "beside")
+        for folder in self.mine / "part", beside:
+            self.assertEqual(self.pick(folder)[1]["account"], "private")
+        self.trust("private", beside)
+        answer = self.pick(beside, "--account", "private")[1]
+        self.assertEqual((answer["account"], answer["trust_missing"]), (None, {"private": "cd ~/mine && claude"}))
+
+    def test_trust_of_a_folder_above_does_not_count(self):
+        self.reading("private", 0, 0)
+        self.trust("private", self.home, self.mine)
+        inner, plain = self.repository("mine/inner", "https://github.com/me/inner.git"), self.home / "plain/part"
+        plain.mkdir(parents=True)
+        for folder in inner, plain:
+            self.assertIsNone(self.pick(folder, "--account", "private")[1]["account"])
+
+    def test_only_true_is_trust(self):
+        self.reading("private", 0, 0)
+        for value in False, None, "false", 1:
+            self.trust("private", self.mine, value=value)
+            self.assertIsNone(self.pick(self.mine, "--account", "private")[1]["account"])
+
+    def test_a_link_and_a_tilde(self):
+        self.reading("work", 0, 0)
+        (self.home / "link").symlink_to(self.firm)
+        self.assertEqual(self.pick(self.home / "link")[1]["folder"], str(self.firm))
+        self.assertEqual(self.pick("~/mine", HOME=str(self.home))[1]["folder"], str(self.mine))
+        self.assertEqual(self.run_it("pick", "")[0], 2)
+
     def test_a_missing_list_or_folder(self):
         self.reading("private", 0, 0)
         self.assertEqual(self.run_it("pick", self.home / "nowhere")[0], 2)
@@ -200,6 +282,7 @@ class Pick(Case):
         self.assertEqual((code, answer["account"]), (2, None))
 
     def test_a_machine_with_one_account(self):
+        (self.config["work"] / ".claude.json").unlink()
         self.config["work"].rmdir()
         self.list.unlink()
         self.reading("private", 0, 50)
@@ -234,6 +317,27 @@ class Usage(Case):
         self.reading("private", None, 40, h5_resets=None)
         self.assertEqual(self.left(), (100, 60))
 
+    def test_a_week_that_ended_long_ago(self):
+        self.reading("private", 100, 100, h5_in=-20 * DAY, d7_in=-15 * DAY, ago=21 * DAY)
+        self.assertEqual(self.left(), (100, 100))
+        self.assertEqual(account.usage("private")["d7_resets"], T0 + 6 * DAY)
+
+    def test_unreadable_logs_and_odd_values_are_skipped_and_said(self):
+        self.reading("private", 30, 40)
+        logs = self.config["private"] / "usage"
+        whole = gzip.compress((logs / "2027-01-15.jsonl").read_bytes() * 50)
+        (logs / "2027-01-13.jsonl.gz").write_bytes(whole[:-12])
+        (logs / "2027-01-12.jsonl.gz").write_bytes(b"no archive")
+        (logs / "2027-01-11.jsonl").mkdir()
+        self.reading("private", "many", 99)
+        self.reading("private", 99, 99, h5_resets="soon")
+        self.assertEqual(self.left(), (70, 60))
+        self.assertEqual(account.usage("private")["unreadable_logs"], 3)
+        self.assertIn("3 logs unreadable", self.pick_why())
+
+    def pick_why(self):
+        return self.run_it("pick", self.mine)[1]
+
     def test_the_newest_log_without_a_reading_and_broken_lines(self):
         self.reading("private", 30, 40, day="2027-01-14")
         (self.config["private"] / "usage/2027-01-15.jsonl").write_text('{"kind":"turn"}\n{"kind":"pct","h5"\n')
@@ -252,7 +356,14 @@ class Status(Case):
         entry.parent.mkdir(parents=True, exist_ok=True)
         entry.write_text(json.dumps({"pid": process.pid, "procStart": start.strip(), "kind": kind, "name": name, "cwd": str(cwd),
                                      "sessionId": f"id-{name}", "jobId": f"job-{name}", "status": "busy"}))
+        self.job(on, name, cwd=str(cwd))
         return process
+
+    def job(self, on, name, **state):
+        file = self.config[on] / f"jobs/job-{name}/state.json"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(state))
+        return file
 
     def setUp(self):
         super().setUp()
@@ -278,7 +389,7 @@ class Status(Case):
 
     def test_a_session_on_private_sees_no_more_than_work_session(self):
         for args in ["status"], ["status", "--json"]:
-            for env in self.INSIDE, {"CLAUDE_CODE_SESSION_ID": "x"}, {**self.INSIDE, "CLAUDE_CONFIG_DIR": "/some/other"}:
+            for env in self.INSIDE, {"CLAUDE_CODE_SESSION_ID": "x"}, {"CLAUDECODE": "1"}, {**self.INSIDE, "CLAUDE_CONFIG_DIR": "/some/other"}:
                 out = self.run_it(*args, **env)[1]
                 self.assertIn("work session", out)
                 self.assertIn("own-direction", out)
@@ -286,10 +397,24 @@ class Status(Case):
                 self.assertNotIn("firm", out)
 
     def test_a_work_only_session_that_went_elsewhere_stays_hidden(self):
-        job = self.config["work"] / "jobs/job-moved-direction/state.json"
-        job.parent.mkdir(parents=True)
-        job.write_text(json.dumps({"cwd": str(self.firm)}))
+        moved = {"cwd": str(self.mine)}
+        log = str(self.config["work"] / "projects" / account.guard.slug(str(self.firm)) / "x.jsonl")
+        for state in {"cwd": str(self.firm)}, {**moved, "originCwd": str(self.firm)}, {**moved, "linkScanPath": log}:
+            self.job("work", "moved-direction", **state)
+            self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1], state)
+
+    def test_what_cannot_be_told_is_hidden(self):
+        job = self.job("work", "moved-direction", cwd=str(self.mine))
+        self.assertIn("moved", self.run_it("status", **self.INSIDE)[1])
+        job.write_text('{"cwd": "')
         self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1])
+        job.unlink()
+        self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1])
+        self.session("private", "strayed-direction", self.firm)
+        self.session("private", "placeless-direction", "")
+        out = self.run_it("status", **self.INSIDE)[1]
+        self.assertNotIn("strayed", out)
+        self.assertNotIn("placeless", out)
 
     def test_an_unnamed_folder_on_work_and_a_missing_list_hide_too(self):
         self.session("work", "odd-direction", self.stranger)
@@ -329,14 +454,8 @@ class Start(Case):
         super().setUp()
         self.reading("private", 10, 40)
         self.reading("work", 10, 90)
-        self.trust("private", self.mine)
-        self.trust("work", self.mine, self.firm)
         self.brief = self.firm / "now.md"
         self.brief.write_text("made up")
-
-    def trust(self, on, *folders):
-        file = self.home / (".claude.json" if on == "private" else ".claude-work/.claude.json")
-        file.write_text(json.dumps({"projects": {str(f): {"hasTrustDialogAccepted": True} for f in folders}}))
 
     def start(self, folder, *args, prompt="do it", name="new-01", **env):
         code, out, err = self.run_it("start", folder, "--name", name, *args, "--", prompt, **env)
@@ -356,25 +475,48 @@ class Start(Case):
         cwd, args, env = self.called()
         self.assertEqual((cwd, args), (str(self.mine), ["--bg", "--name", "new-01", "--model", "opus", "--", "do it"]))
         self.assertNotIn("CLAUDE_CONFIG_DIR", env)
-        for text in "private", "new-01", "1234abcd", "claude attach":
+        job = next((self.config["private"] / "jobs").iterdir()).name
+        for text in "private: new-01", f"look at it: claude attach {job}":
             self.assertIn(text, out)
 
     def test_on_work(self):
         code, out = self.start(self.firm, prompt=f"Read {self.brief}")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.called()[2]["CLAUDE_CONFIG_DIR"], str(self.config["work"]))
-        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work claude attach new-01", out)
+        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work claude attach ", out)
 
-    def test_nothing_of_the_starting_session_goes_along(self):
-        own = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_JOB_DIR": "/j", "CLAUDE_PID": "1", "CLAUDE_USAGE_SESSION": "s",
-               "CLAUDE_CODE_MESSAGING_TOKEN": "t", "AI_AGENT": "a", "PLANNOTATOR_SESSION_TAG": "s", "ANTHROPIC_API_KEY": "k",
-               "CLAUDE_CODE_OAUTH_TOKEN": "t"}
+    def test_only_named_variables_go_along(self):
+        tools = [self.home / f for f in (".local/bin", ".cargo/bin", "mine/bin", "mine/.venv/bin", "loose/bin", ".claude/guard",
+                                         ".local/share/mise/installs/node/9/bin", ".local/share/mise/shims", ".wt/bin")]
+        for folder in tools:
+            folder.mkdir(parents=True, exist_ok=True)
+        (self.home / ".wt/.git").mkdir()
+        path = [*map(str, tools), "bin", "", ".", "/tmp/x", f"{self.home}/bin", "/usr/bin", "/bin", "/usr/bin"]
+        kept = {"USER": "u", "LANG": "l", "LC_ALL": "C", "TERM": "t", "SHELL": "/bin/zsh", "SSH_AUTH_SOCK": "/s", "TMPDIR": "/t"}
+        others = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_CHILD_SESSION": "1", "AI_AGENT": "a", "PWD": "/caller",
+                  "ANTHROPIC_API_KEY": "secret-1", "SHOP_DATABASE_PASSWORD": "secret-2", "NODE_OPTIONS": "x", "DYLD_INSERT_LIBRARIES": "x"}
         with at(self.mine):
-            code, out = self.start(self.mine, **own, CLAUDE_CODE_CHILD_SESSION="1", CLAUDE_CODE_STARTER_SOMETHING="0", OTHER="kept")
+            code, out = self.start(self.mine, **{**others, **kept, "PATH": ":".join(path)})
         self.assertEqual(code, 0, out)
+        self.assertNotIn("secret", out)
         env = self.called()[2]
-        self.assertFalse(own.keys() & env.keys())
-        self.assertEqual((env["OTHER"], env["CLAUDE_CODE_CHILD_SESSION"], env["CLAUDE_CODE_STARTER_SOMETHING"]), ("kept", "1", "0"))
+        for own_of_the_shell in "PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING":
+            env.pop(own_of_the_shell, None)
+        wanted = ":".join(str(self.home / f) for f in (".local/bin", ".cargo/bin", ".local/share/mise/shims", "bin")) + ":/usr/bin:/bin"
+        self.assertEqual(env, {**kept, "HOME": str(self.home), "PATH": wanted})
+
+    def test_nothing_waits_in_its_input(self):
+        with tempfile.TemporaryFile() as typed:
+            typed.write(b"typed")
+            typed.seek(0)
+            before = os.dup(0)
+            os.dup2(typed.fileno(), 0)
+            try:
+                self.start(self.mine)
+            finally:
+                os.dup2(before, 0)
+                os.close(before)
+        self.assertIn("stdin:\n", Path(f"{self.claude}.log").read_text())
 
     def test_account_chooses_among_the_allowed(self):
         code, out = self.start(self.mine, "--account", "work")
@@ -389,19 +531,15 @@ class Start(Case):
         self.assertIsNone(self.called())
 
     def test_untrusted_starts_nothing(self):
-        self.trust("private")
-        code, out = self.start(self.mine)
-        self.assertEqual((code, self.called()), (2, None))
-        self.assertIn("trust", out)
-        self.assertIn("cd ~/mine && claude", out)
         self.trust("work")
-        self.assertIn("cd ~/mine && CLAUDE_CONFIG_DIR=~/.claude-work claude", self.start(self.mine, "--account", "work")[1])
-        self.assertIsNone(self.called())
-        self.assertEqual(json.loads((self.home / ".claude.json").read_text()), {"projects": {}})
-
-    def test_trust_of_a_folder_holds_below_it(self):
-        (self.mine / "part").mkdir()
-        self.assertEqual(self.start(self.mine / "part")[0], 0)
+        code, out = self.start(self.mine, "--account", "work")
+        self.assertEqual((code, self.called()), (2, None))
+        self.assertIn("cd ~/mine && CLAUDE_CONFIG_DIR=~/.claude-work claude", out)
+        self.assertEqual(json.loads((self.config["work"] / ".claude.json").read_text()), {"projects": {}})
+        self.reading("private", 97, 97, ago=0)  # work would be first
+        code, out = self.start(self.mine)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", self.called()[2])
 
     def test_no_room_starts_nothing(self):
         for name in "private", "work":
@@ -451,6 +589,35 @@ class Start(Case):
         code, out = self.start(self.mine)
         self.assertEqual(code, 2)
         self.assertIn("broken", out)
+
+    def test_a_start_without_a_session(self):
+        for text in "Not logged in", "":
+            self.claude.write_text(f"#!/bin/sh\necho '{text}'\n")
+            code, out = self.start(self.mine)
+            self.assertEqual(code, 2)
+            self.assertIn(text or "said nothing", out)
+            self.assertNotIn("look at it", out)
+
+    def test_another_session_does_not_count(self):
+        old = self.config["private"] / "jobs/00000000/state.json"
+        old.parent.mkdir(parents=True)
+        old.write_text('{"name": "new-01"}')
+        self.claude.write_text('#!/bin/sh\nmkdir -p "$HOME/.claude/jobs/11111111"\n'
+                               'echo \'{"name": "other-01"}\' > "$HOME/.claude/jobs/11111111/state.json"\n')
+        self.assertEqual(self.start(self.mine)[0], 2)
+
+    def test_a_session_that_shows_up_late_and_output_kept_open(self):
+        self.claude.write_text('#!/bin/sh\n(sleep 0.3; mkdir -p "$HOME/.claude/sessions"; echo \'{"kind": "bg", "name": "new-01", '
+                               '"jobId": "22222222"}\' > "$HOME/.claude/sessions/7.json"; sleep 5) &\n')
+        began = time.time()
+        with mock.patch.object(account, "PATIENCE", 4):
+            code, out = self.start(self.mine)
+        self.assertEqual(code, 0, out)
+        self.assertIn("attach 22222222", out)
+        self.assertLess(time.time() - began, 4)
+
+    def test_an_empty_prompt(self):
+        self.assertEqual((self.start(self.mine, prompt=" ")[0], self.called()), (2, None))
 
     def test_a_name_that_is_an_option(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
