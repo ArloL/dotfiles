@@ -28,7 +28,7 @@ First name the app's main task and its main list, in a sentence. The main task i
 | C11 Drag and drop | File in from the Finder, reorder, content out | Every direction that makes sense here works, with feedback | One fails | All fail |
 | C12 The user's Mac | Dark mode, title-bar double-click, login items | Follows the system without being told; asks before running in the background | Follows only after a setting | Can't follow, or installs helpers silently |
 
-Before C5, read *Close windows when quitting an application*: it is on by default, and an app that then opens without its windows hasn't failed. *Keyboard navigation* and *Full Keyboard Access* change C6. Change settings only on a test account or a virtual machine.
+Before C5, read *Close windows when quitting an application*: it is on by default, and an app that then opens without its windows hasn't failed. *Keyboard navigation* and *Full Keyboard Access* change C6. Change settings only on a test account or a virtual machine. `mac-vm.md` has one ready.
 
 Published verdicts on an app go stale: test the version in front of you. Wait a second after each input before reading the result.
 
