@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each wakes one --wait, not the next), a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up."""
+"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each wakes one --wait, not the next), a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
 import argparse
 import functools
 import json
@@ -12,8 +12,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-PROJECTS = Path.home() / ".claude/projects"
-USAGE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "statusline-latest.json"
+ACCOUNT = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")  # the one the session itself runs on
+PROJECTS = ACCOUNT / "projects"
+USAGE = ACCOUNT / "statusline-latest.json"
 READS = {"view", "list", "diff", "checks", "status", "watch", "download", "listen"}
 COMPACTED = "This session is being continued"
 
@@ -114,11 +115,25 @@ def repo_of(cwd):
     return short(url) if url else cwd
 
 
+def program(name):
+    return shutil.which(name) or str(Path.home() / ".dotfiles/bin" / name)
+
+
+def next_account():
+    """What `claude-account` says about where to go on, in a line; None without that command."""
+    if not Path(program("claude-account")).exists():
+        return None
+    try:
+        out = subprocess.run([program("claude-account"), "pick", os.getcwd()], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"! claude-account pick failed: {e}"
+    return ", ".join((out.stdout or out.stderr).strip().splitlines()) or f"! claude-account pick failed: exit {out.returncode}"
+
+
 def leases(session):
     """A line per lease of this session, per request for one and per waiter in its queue, each with a key if it is worth waking for, the same until something changes."""
-    program = shutil.which("lease") or str(Path.home() / ".dotfiles/bin/lease")
     try:
-        out = subprocess.run([program, "status", "--json"], capture_output=True, text=True, timeout=5)
+        out = subprocess.run([program("lease"), "status", "--json"], capture_output=True, text=True, timeout=30)
         if out.returncode:
             raise ValueError((out.stderr.strip().splitlines() or [f"exit {out.returncode}"])[-1])
         state, lines, held = json.loads(out.stdout), [], set()
@@ -214,7 +229,7 @@ def session_in(log):
 
 
 def repeated_moves(own, since, times=3):
-    """Moves made `times` times or more since then, by this orchestrator and those before it, as a handover hides them from each. A name used twice means the session started last before the one that took over; a chain ends at a log untouched since then."""
+    """Moves made `times` times or more since then, by this orchestrator and those before it, as a handover hides them from each. A name used twice means the session started last before the one that took over; a chain ends at a log untouched since then or on another account."""
     recent = [session_in(log) for log in PROJECTS.glob("*/*.jsonl") if log.stat().st_mtime >= since.timestamp()]
     seen, session = {}, session_in(own)
     while session:
@@ -292,6 +307,9 @@ def main():
             wake = datetime.fromtimestamp(reset + 120)
             print(f"          {name.replace('_', ' ')} resets {datetime.fromtimestamp(reset):%a %H:%M}, "
                   f"wake-up: {wake.minute} {wake.hour} {wake.day} {wake.month} *")
+    account = spent and next_account()
+    if account:
+        print(f"account   {account}")
     for line, _ in claims:
         print(f"lease     {line}")
     for move, when in again.items():
