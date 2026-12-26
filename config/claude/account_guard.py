@@ -8,6 +8,7 @@ The list names folders and owners, so it lives outside this public repository:
     work-only owner github.com/employer  or a host alone
     either owner github.com/me
     either folder ~/some/repository      also what lies below it, if it has no remote
+    neither folder ~/another/folder      no account, for everything below it
 
 Whatever isn't named may be opened by no account. Only the hook's own command line
 can pick another list (--list FILE). No subprocess: a busy Mac takes seconds to start one.
@@ -25,6 +26,7 @@ import unicodedata
 PATIENCE = 50  # seconds; the hook's timeout in settings.json is 60, this answers first
 UNKNOWN = "\ue001"
 QUOTED = 0xE100
+TEMPS = ("/tmp", "/var/tmp", "/var/folders")
 GLOB = re.compile(r"[*?\[" + UNKNOWN + "]")
 
 
@@ -63,12 +65,18 @@ def read(path, size=1 << 18):
         return ""
 
 
+def first_cwd(transcript):
+    """The folder a session began in, from its log."""
+    match = re.search(r'"cwd":\s*("(?:[^"\\]|\\.)*")', read(transcript, 1 << 16))
+    return json.loads(match[1]) if match else None
+
+
 # --- the list and the classes of folders ---------------------------------------------------
 
 class List:
     def __init__(self, path, home):
         self.path, self.spelled = path, {}
-        self.folders, self.owners = {"work-only": [], "either": []}, {"work-only": [], "either": []}
+        self.folders, self.owners = {"neither": [], "work-only": [], "either": []}, {"work-only": [], "either": []}
         try:
             with open(path, encoding="utf-8") as file:
                 lines = file.read().splitlines()
@@ -78,13 +86,13 @@ class List:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            match = re.fullmatch(r"(work-only|either)\s+(folder|owner)\s+(\S.*)", line)
+            match = re.fullmatch(r"(neither|work-only|either)\s+(folder|owner)\s+(\S.*)", line)
             value = match and match[3]
             if match and match[2] == "folder" and re.match(r"~?/", value):
                 folder = os.path.realpath(home + value[1:] if value[0] == "~" else value)
                 self.folders[match[1]].append(norm(folder))
                 self.spelled[norm(folder)] = folder
-            elif match and match[2] == "owner" and re.fullmatch(r"[\w-]+(\.[\w-]+)+(/[\w.-]+)*", value):
+            elif match and match[2] == "owner" and match[1] != "neither" and re.fullmatch(r"[\w-]+(\.[\w-]+)+(/[\w.-]+)*", value):
                 self.owners[match[1]].append(value.casefold())
             else:
                 raise Refused(f"line {number} of the list {path} is broken. Mend it; until then nothing runs.")
@@ -146,7 +154,13 @@ class Repository:
 
 
 class Folders:
-    def __init__(self, names, home, temps):
+    # What is in the work account's folder: OPEN to every session, or BY_SESSION, or else for work-only sessions alone
+    OPEN = re.compile(r"(settings.*\.json|\.claude\.json.*|CLAUDE\.md|skills|plugins|rules|agents|commands|usage|sessions|daemon|cache"
+                      r"|backups|policy-limits.*|remote-settings.*|statusline-latest\.json)$", re.I)
+    BY_SESSION = {"projects", "jobs", "plans", "file-history", "session-env", "tasks", "todos", "debug", "image-cache"}
+
+    def __init__(self, names, home, temps=TEMPS, session="", transcript=""):
+        self.session, self.transcript, self.left = session, transcript, {}
         self.names, self.home, self.temps = names, home, [norm(os.path.realpath(t)) for t in temps]
         self.repositories, self.classes = {}, {}
 
@@ -184,9 +198,67 @@ class Folders:
     def work_slug(self, name):
         return any((name.casefold() + "-").startswith(slug(folder) + "-") for folder in self.names.folders["work-only"])
 
+    def left_by_work(self, path):
+        """Whether a work-only session left this in ~/.claude-work, or nobody can tell who did."""
+        config = self.home + "/.claude-work"
+        if not under(norm(path), norm(config)) or norm(path) == norm(config):
+            return False
+        parts = (path if under(path, config) else norm(path))[len(config) + 1:].split("/")
+        if self.OPEN.match(parts[0]) or parts[0] in self.BY_SESSION and len(parts) == 1:
+            return False
+        if parts[0] not in self.BY_SESSION:
+            return True
+        key = tuple(parts[:3 if parts[0] == "projects" else 2])
+        if key not in self.left:
+            self.left[key] = self.left_under(config, *key)
+        return self.left[key]
+
+    def left_under(self, config, kind, name, entry=""):
+        def closed(places):
+            return not places or any(self.of(place)[0] not in ("either", "ordinary") for place in places)
+
+        projects = config + "/projects"
+        if kind == "projects":
+            if self.work_slug(name):
+                return True
+            cwd = first_cwd(f"{projects}/{name}/{re.sub('[.]jsonl$', '', entry)}.jsonl") if entry else None
+            if cwd or norm(os.path.dirname(self.transcript)) == norm(f"{projects}/{name}"):
+                return bool(cwd) and closed([cwd])
+            logs = [first_cwd(f"{projects}/{name}/{log}") for log in self.children(f"{projects}/{name}") if log.endswith(".jsonl")]
+            return closed([cwd for cwd in logs if cwd])
+        if kind == "plans":
+            own = read(self.transcript, 1 << 20) if self.transcript else ""
+            return not any(name.startswith(plan) for plan in re.findall(r'"slug":\s*"([^"]+)"', own))
+        if self.session and (name == self.session[:8] if kind == "jobs" else name.startswith(self.session)):
+            return False
+        if kind == "jobs":
+            try:
+                state = json.loads(read(f"{config}/jobs/{name}/state.json"))
+                return closed([state[k] for k in ("cwd", "originCwd") if state.get(k)])
+            except (ValueError, TypeError, AttributeError):
+                return True
+        match = re.match(r"[0-9a-f-]{12,36}", name)
+        logs = [first_cwd(f"{projects}/{project}/{match[0]}.jsonl") for project in self.children(projects)] if match else []
+        return closed([cwd for cwd in logs if cwd])
+
+    def roots(self, near, work):
+        """The closed places a search or a pattern from the folder near may get into: compared form, path, class."""
+        found = [(f, self.names.spelled[f], "neither") for f in self.names.folders["neither"]]
+        if work:
+            return found
+        found += [(f, self.names.spelled[f], "work") for f in self.names.folders["work-only"]]
+        config = self.home + "/.claude-work"
+        if under(norm(config), near) or under(near, norm(config)):
+            for name in self.children(config):
+                inner = [f"{config}/{name}/{child}" for child in self.children(f"{config}/{name}")] if name in self.BY_SESSION else []
+                found += [(norm(p), p, "work") for p in inner or [f"{config}/{name}"] if self.left_by_work(p)]
+        return found
+
     def of_repository(self, repository, depth=0):
-        """work, either or unnamed, and for unnamed the line that would name it."""
+        """neither, work, either or unnamed, and for unnamed the line that would name it."""
         places = {norm(os.path.realpath(p)) for p in (repository.folder, repository.main)}
+        if any(under(p, f) for p in places for f in self.names.folders["neither"]):
+            return "neither", None
         if any(self.work_folder(p) for p in places):
             return "work", None
         strangers = []
@@ -214,7 +286,10 @@ class Folders:
     def of(self, path):
         """Class of a path, the repository's folder, and the line that would name it."""
         real = os.path.realpath(path)
-        if self.work_folder(path) or self.work_folder(real):
+        for folder in self.names.folders["neither"]:
+            if under(norm(path), folder) or under(norm(real), folder):
+                return "neither", self.names.spelled[folder], None
+        if self.work_folder(path) or self.work_folder(real) or self.left_by_work(path) or self.left_by_work(real):
             return "work", real, None
         folder = real if os.path.isdir(real) else os.path.dirname(real)
         if folder not in self.classes:
@@ -222,9 +297,9 @@ class Folders:
             answer = ("ordinary", folder, None)
             for i, repository in enumerate(around):
                 kind, line = self.of_repository(repository)
-                if kind == "work" or not i:
+                if kind in ("work", "neither") or not i:
                     answer = kind, repository.main, line
-                if kind == "work":
+                if kind in ("work", "neither"):
                     break
             self.classes[folder] = answer
         return self.classes[folder]
@@ -234,19 +309,20 @@ class Folders:
         inner = folder[len(self.home):]
         return under(folder, self.home) and "/." not in inner and not inner.startswith("/Library/") and not self.temporary(folder)
 
-    def below(self, folder, depth=None):
-        """The first work-only or unnamed place a search from this folder gets into."""
+    def below(self, folder, depth=None, work=False):
+        """The first closed place a search from this folder gets into; work: for a work-only session."""
         here = norm(os.path.realpath(folder))
-        for root in self.names.folders["work-only"]:
+        for root, spelled, kind in self.roots(here, work):
             if under(root, here) and root != here and (
                     depth is None or depth > root[len(here):].strip("/").count("/") + 1):
-                return "work", self.names.spelled[root], None
-        for config in ".claude", ".claude-work":
-            projects = os.path.join(self.home, config, "projects")
-            if under(norm(projects), here) and depth is None:
-                for name in self.children(projects):
-                    if self.work_slug(name):
-                        return "work", os.path.join(projects, name), None
+                return kind, spelled, None
+        if work:
+            return None
+        projects = os.path.join(self.home, ".claude/projects")
+        if under(norm(projects), here) and depth is None:
+            for name in self.children(projects):
+                if self.work_slug(name):
+                    return "work", os.path.join(projects, name), None
         if self.around(os.path.realpath(folder)):
             return None
         todo, budget = [(os.path.realpath(folder), 1)], 2000
@@ -264,7 +340,7 @@ class Folders:
         return None
 
     def closed(self, kind, root):
-        return kind == "work" or kind == "unnamed" and self.private_matter(root)
+        return kind in ("work", "neither") or kind == "unnamed" and self.private_matter(root)
 
     @staticmethod
     def children(folder):
@@ -279,19 +355,17 @@ class Folders:
 class Session:
     def __init__(self, event, env, names, home, temps):
         self.names, self.home, self.env = names, home, env
-        self.folders = Folders(names, home, temps)
+        transcript = event.get("transcript_path") or ""
+        self.folders = Folders(names, home, temps, event.get("session_id") or "", transcript)
         self.cwd = event.get("cwd") or "/"
         self.account = self.account_of(env.get("CLAUDE_CONFIG_DIR"))
         if not self.account:
             raise Refused(f"{env.get('CLAUDE_CONFIG_DIR')!r} is no known account. "
                           "Start with CLAUDE_CONFIG_DIR unset (private) or ~/.claude-work (work).")
         starts = [env.get("CLAUDE_PROJECT_DIR") or self.cwd]
-        first = re.search(r'"cwd":\s*("(?:[^"\\]|\\.)*")', read(event.get("transcript_path") or "", 1 << 16))
-        if first:
-            starts.append(json.loads(first[1]))
+        starts += [cwd for cwd in [first_cwd(transcript) if transcript else None] if cwd]
         kinds = [self.folders.of(start) for start in starts]
-        self.start = next((k for k in kinds if k[0] == "work"), None) or next(
-            (k for k in kinds if k[0] == "unnamed"), kinds[0])
+        self.start = next((k for wanted in ("neither", "work", "unnamed") for k in kinds if k[0] == wanted), kinds[0])
         self.work = self.start[0] == "work"
         self.allow(self.start)
         self.origin = starts[0]
@@ -305,11 +379,17 @@ class Session:
 
     def allow(self, place):
         kind, root, line = place
+        if kind == "neither":
+            self.refuse_neither(root)
         if kind == "unnamed":
             self.refuse_unnamed(root, line)
         if kind == "work" and self.account != "work":
             raise Refused(f"{self.folders.tilde(root)} is work only and this is the private account. Start it on work: "
                           f"cd FOLDER && CLAUDE_CONFIG_DIR=~/.claude-work claude --bg 'Read PATH'")
+
+    def refuse_neither(self, root):
+        raise Refused(f"{self.folders.tilde(root)} is for neither account, says {self.names.path}. Leave it out; "
+                      "only the user may change that.")
 
     def refuse_unnamed(self, root, line):
         raise Refused(f"{self.folders.tilde(root)} is not named in {self.names.path}, so no account may open it. "
@@ -335,8 +415,12 @@ class Session:
             place = self.glob(path, mode)
         else:
             place = self.folders.of(path)
-            if not self.folders.closed(place[0], place[1]) and mode == "search" and not self.work:
-                place = self.folders.below(path, depth) or place
+            if place[0] != "neither" and mode == "search" and (self.work or not self.folders.closed(place[0], place[1])):
+                place = self.folders.below(path, depth, self.work) or place
+        if place[0] == "neither":
+            self.refuse_neither(place[1])
+        if mode == "write" and under(path, self.home + "/.claude-work/plans") and not os.path.lexists(path):
+            return
         if place[0] == "unnamed" and self.folders.closed(place[0], place[1]):
             self.refuse_unnamed(place[1], place[2])
         if place[0] == "work" and not self.work:
@@ -352,22 +436,22 @@ class Session:
         base = os.path.realpath("/".join(parts[:cut]) or "/")
         rest = [norm(part.replace(UNKNOWN, "*")) for part in parts[cut:]]
         place = self.folders.of(base)
-        if self.folders.closed(place[0], place[1]) or self.work:
+        if self.folders.closed(place[0], place[1]) and not (self.work and place[0] == "work"):
             return place
         wanted = [p for p in norm(base).split("/") if p] + rest
-        for root in self.names.folders["work-only"]:
+        for root, spelled, kind in self.folders.roots(norm(base), self.work):
             for i, part in enumerate(root.strip("/").split("/")):
                 if i >= len(wanted):
                     if mode != "search":
                         break
-                    return "work", self.names.spelled[root], None
+                    return kind, spelled, None
                 if wanted[i] == "**":
-                    return "work", self.names.spelled[root], None
+                    return kind, spelled, None
                 if not fnmatch.fnmatchcase(part, wanted[i]):
                     break
             else:
-                return "work", self.names.spelled[root], None
-        if not self.folders.around(base):
+                return kind, spelled, None
+        if not self.work and not self.folders.around(base):
             for name in self.folders.children(base)[:500]:
                 child = os.path.join(base, name)
                 if fnmatch.fnmatchcase(norm(name), rest[0]) and os.path.lexists(os.path.join(child, ".git")):
@@ -435,27 +519,77 @@ class Session:
                 self.path(attachment["file_path"])
 
     def allow_cwd(self):
-        if not self.work and self.folders.of(self.cwd)[0] == "work":
+        kind, root, _ = self.folders.of(self.cwd)
+        if kind == "neither":
+            self.refuse_neither(root)
+        if not self.work and kind == "work":
             self.refuse_work(self.folders.tilde(self.cwd))
 
     # starting sessions
 
+    MODEL = r"(?:opus|sonnet|haiku|fable|claude-(?:opus|sonnet|haiku|fable)-[\d-]{1,15})(?:\[1m\])?"
+    OPTIONS = (r"(?:\s+(?:--model[ =]['\"]?" + MODEL + r"['\"]?|--effort[ =](?:low|medium|high|xhigh|max)"
+               r"|--permission-mode[ =](?:auto|plan|manual|acceptEdits|dontAsk)))*")
     CLEAN = re.compile(
         r"cd\s+(['\"]?)(?P<folder>[\w@%+.,/~-]+)\1\s*&&\s*CLAUDE_CONFIG_DIR=(?P<account>[\w./~-]+)\s+claude\s+(?:--bg|--background)"
-        r"(?:\s+--(?:model|effort|permission-mode)[ =][\w.-]+)*(?:\s+--)?"
-        r"\s+(['\"]?)(?:Read )?(?P<path>[\w@%+.,/~-]+)\4\s*(?:>\s*/dev/null\s*)?(?:2>&1\s*)?")
+        + OPTIONS + r"(?:\s+--name[ =](?P<name>[\w.-]+))?" + OPTIONS + r"(?:\s+--)?"
+        r"\s+(['\"]?)(?P<prompt>(?:Read )?[\w@%+.,/~-]+)\5\s*(?:>\s*/dev/null\s*)?(?:2>&1\s*)?")
+
+    def full(self, path, cwd):
+        return os.path.normpath(os.path.join(cwd, self.home + path[1:] if re.match("~(/|$)", path) else path))
 
     def clean_start(self, command):
         """The one way from another session into a work-only folder: on work, in the background, told only a path."""
         match = self.CLEAN.fullmatch(command.replace("\\\n", " ").strip())
         if not match:
             return False
-        def full(path, cwd):
-            return os.path.join(cwd, self.home + path[1:] if path.startswith("~/") else path)
-        folder = full(match["folder"], self.cwd)
-        path = full(match["path"], folder)
-        return (self.account_of(full(match["account"], self.cwd)) == "work" and self.folders.of(folder)[0] == "work"
-                and self.folders.of(path)[0] == "work" and os.path.exists(path))
+        return self.account_of(self.full(match["account"], self.cwd)) == "work" and self.carries_nothing(
+            self.full(match["folder"], self.cwd), match["prompt"], match["name"])
+
+    def carries_nothing(self, folder, prompt, name=None, model=None):
+        """The prompt is a file in a work-only folder, the name a word of the folder's path or "work", with a number."""
+        match = re.fullmatch(r"(?:Read )?([\w@%+.,/~-]+)", prompt)
+        if not match or self.folders.of(folder)[0] != "work" or model and not re.fullmatch(self.MODEL, model):
+            return False
+        words = {"work", "session", *norm(self.folders.tilde(folder)).split("/")}
+        if name and not {norm(name), re.sub(r"-\d{1,3}$", "", norm(name))} & words:
+            return False
+        path = self.full(match[1], folder)
+        return self.folders.of(path)[0] == "work" and os.path.exists(path)
+
+    def chooser(self, args, cwd):
+        """claude-account: pick and status only tell; start is judged as the `claude --bg` it will run."""
+        before = args[:args.index("--")] if "--" in args else args
+        if not args or args[0] in ("pick", "status") or set(before) & {"-h", "--help"}:
+            return
+        options, words, rest = {}, [], list(args[1:])
+        while args[0] == "start" and rest:
+            arg = rest.pop(0)
+            if arg == "--":
+                words += rest
+                break
+            name, equal, value = arg.partition("=")
+            if name in ("--name", "--model", "--account") and (equal or rest):
+                options[name] = value if equal else rest.pop(0)
+            else:
+                words.append(arg)
+        if len(words) != 2 or UNKNOWN in words[0] or words[0].startswith("-"):
+            raise Refused("this start can't be read. Write it out: "
+                          "claude-account start FOLDER --name NAME [--model M] [--account A] -- 'PROMPT'.")
+        folder, account = self.full(words[0], cwd), options.get("--account")
+        place = self.folders.of(folder)
+        if place[0] != "work":
+            self.allow(place)
+            if self.work:
+                self.refuse_carrying()
+        elif account == "private":
+            raise Refused(f"{self.folders.tilde(folder)} is work only and this would start it on the private account.")
+        elif not self.work and not self.carries_nothing(folder, words[1], options.get("--name"), options.get("--model")):
+            raise Refused("into a work-only folder goes only a path: claude-account start FOLDER --name work-NN -- 'Read PATH', "
+                          "PATH being a file there, the name a word of the folder's path or work, with a number.")
+
+    def refuse_carrying(self):
+        raise Refused("a work-only session starts no session outside the work-only folders: the prompt would carry work out.")
 
     NO_SESSION = {"agents", "stop", "kill", "rm", "auth", "auto-mode", "doctor", "gateway", "import", "install", "mcp",
                   "plugin", "plugins", "purge", "setup-token", "update", "upgrade", "accept-program"}
@@ -496,7 +630,7 @@ class Session:
             raise Refused("a work-only session is started from here only as: "
                           "cd FOLDER && CLAUDE_CONFIG_DIR=~/.claude-work claude --bg 'Read PATH', PATH being a file in FOLDER.")
         if self.work and not work:
-            raise Refused("a work-only session starts no session outside the work-only folders: the prompt would carry work out.")
+            self.refuse_carrying()
 
 
 # --- shell commands ------------------------------------------------------------------------
@@ -992,6 +1126,12 @@ class Shell:
             session.claude([plain(a) for a in args], cwd or "/", config and config != "same" and (
                 UNKNOWN if UNKNOWN in config else os.path.join(cwd or "/", re.sub("^~(?=/|$)", session.home, config))) or config)
             return
+        script = next((i for i, a in enumerate(args) if not a.startswith("-")), None) if CODE.match(program) else None
+        if script is not None and os.path.basename(args[script]) == "claude-account":
+            program, args = "claude-account", args[script + 1:]
+        if program == "claude-account":
+            session.chooser([plain(a) for a in args], cwd or "/")
+            return
         if program in SHELLS:
             for i, arg in enumerate(args):
                 if re.fullmatch(r"-[a-z]*c[a-z]*", arg) and i + 1 < len(args):
@@ -1097,7 +1237,7 @@ class Shell:
 
 # --- the hook ------------------------------------------------------------------------------
 
-def judge(event, env, list_path, home, temps):
+def judge(event, env, list_path, home, temps=TEMPS):
     """None if the event may go on, else why not."""
     if not os.path.lexists(list_path) and not os.path.lexists(home + "/.claude-work"):
         return None  # a machine with one account: nothing to separate
@@ -1124,7 +1264,7 @@ def main(args):
         import pwd
         home = pwd.getpwuid(os.getuid()).pw_dir
         listed = args[1] if args[:1] == ["--list"] else home + "/.local/share/claude-accounts/list"
-        answer = judge(json.load(sys.stdin), os.environ, listed, home=home, temps=["/tmp", "/var/tmp", "/var/folders"])
+        answer = judge(json.load(sys.stdin), os.environ, listed, home=home)
     except Slow:
         answer = "no answer in time, this Mac is busy. Nothing is wrong with the call: try it again."
     except Exception as error:
