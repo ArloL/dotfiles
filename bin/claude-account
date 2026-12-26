@@ -193,6 +193,130 @@ def pick(a):
     return code(answer)
 
 
+# --- start ---------------------------------------------------------------------------------
+
+def caller():
+    """The account of the session that runs this, None for a person in a terminal."""
+    if not (os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_SESSION_ID")):
+        return None
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    return "work" if config and os.path.realpath(config) == os.path.realpath(config_dir("work")) else "private"
+
+
+def refused_to_caller(account, folder, prompt):
+    """What the guard says to the calling session if it starts `claude` itself: this command must not be a way round it."""
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    log = glob.glob(f"{glob.escape(config_dir(caller()))}/projects/*/{glob.escape(session)}.jsonl")
+    command = f"cd {shlex.quote(folder)} && CLAUDE_CONFIG_DIR={shlex.quote(config_dir(account))} claude --bg {shlex.quote(prompt)}"
+    return judge({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": os.getcwd(),
+                  "transcript_path": log[0] if log else ""}, os.environ)
+
+
+def trusted(account, folder):
+    """Whether the owner has answered Claude Code's trust question for the folder or one above it."""
+    try:
+        with open(os.path.join(HOME if account == "private" else config_dir(account), ".claude.json"), encoding="utf-8") as file:
+            projects = json.load(file)["projects"]
+        return any(projects.get(str(f), {}).get("hasTrustDialogAccepted") is True for f in (Path(folder), *Path(folder).parents))
+    except (OSError, ValueError, KeyError, AttributeError):
+        return False
+
+
+def command_on(account):
+    return "claude" if account == "private" else f"CLAUDE_CONFIG_DIR=~/{ACCOUNTS[account]} claude"
+
+
+def start(a):
+    folder = existing(a.folder)
+    answer = choose(folder, a.account)
+    account = answer["account"]
+    if not account:
+        return tell(answer)
+    refused = caller() and refused_to_caller(account, folder, a.prompt) or refusal(account, folder, a.prompt)
+    if refused:
+        raise Error(f"nothing started: {refused}")
+    if not trusted(account, folder):
+        raise Error(f"nothing started: {tilde(folder)} isn't trusted on {account} yet, and only the owner may answer that. In a terminal: "
+                    f"cd {tilde(folder) if shlex.quote(folder) == folder else shlex.quote(folder)} && {command_on(account)}, answer the question, leave with /exit. Then start again.")
+    env = {k: v for k, v in os.environ.items() if STARTER.match(k) or not OWN.match(k)}
+    env.update(environment(account))
+    model = ["--model", a.model] if a.model else []
+    done = subprocess.run(["claude", "--bg", "--name", a.name, *model, "--", a.prompt], cwd=folder, env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if done.returncode:
+        raise Error(f"claude ended with {done.returncode}: {done.stdout.strip()}")
+    print(f"{account}: {a.name}\n{answer['why']}\nlook at it: {command_on(account)} attach {a.name}\n{done.stdout.strip()}")
+    return 0
+
+
+# --- status --------------------------------------------------------------------------------
+
+def load(path):
+    with contextlib.suppress(OSError, ValueError):
+        with open(path, encoding="utf-8") as file:
+            found = json.load(file)
+        return found if isinstance(found, dict) else {}
+    return {}
+
+
+def running(account):
+    """What Claude Code notes about its background sessions, one file per process, without those left by dead ones."""
+    noted = [load(path) for path in glob.glob(glob.escape(config_dir(account)) + "/sessions/*.json")]
+    noted = {str(n["pid"]): n for n in noted if n.get("kind") == "bg" and n.get("pid")}
+    if not noted:
+        return []
+    listed = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(noted)], capture_output=True, text=True, timeout=30,
+                            env={"TZ": "UTC", "LC_ALL": "C", "PATH": "/usr/bin:/bin"}).stdout
+    started = {pid: " ".join(rest) for pid, *rest in (line.split() for line in listed.splitlines() if line.strip())}
+    return [n for pid, n in noted.items() if pid in started and started[pid] == " ".join((n.get("procStart") or started[pid]).split())]
+
+
+def hidden(account, session, folders):
+    """From private a work-only session is only a "work session"; also one on work whose folder has no class."""
+    job = load(os.path.join(config_dir(account), "jobs", str(session.get("jobId")), "state.json"))
+    places = [p for p in (session.get("cwd"), job.get("cwd"), job.get("linkScanPath")) if p]
+    kinds = {folders.of(p)[0] for p in places} if folders and places else {"work"}
+    return "work" in kinds or account == "work" and "unnamed" in kinds
+
+
+def sessions():
+    try:
+        folders = guard.Folders(guard.List(list_path(), HOME), HOME, TEMPS)
+    except guard.Refused:
+        folders = None
+    veiled, found = caller() == "private", []
+    for account in ACCOUNTS:
+        for s in sorted(running(account), key=lambda s: str(s.get("name"))):
+            found.append({"account": account, "name": "work session"} if veiled and hidden(account, s, folders) else
+                         {"account": account, "name": s.get("name") or s.get("jobId"), "folder": s.get("cwd"), "status": s.get("status")})
+    return found
+
+
+def status(a):
+    accounts, found = {name: usage(name) for name in ACCOUNTS}, sessions()
+    if a.json:
+        print(json.dumps({"accounts": accounts, "sessions": found}, indent=2, ensure_ascii=False))
+        return 0
+    for name, u in accounts.items():
+        if not u:
+            print(f"{name}: no reading yet")
+            continue
+        h5 = f"until {clock(u['h5_resets'])}" if u["h5_resets"] else "no window open"
+        print(f"{name}: 5 h {u['h5_left']:g} % left, {h5}; week {u['d7_left']:g} % left, until {clock(u['d7_resets'])}; "
+              f"read {span(u['read_seconds_ago'])} ago")
+    for s in found:
+        print(f"  {s['account']:7}  {s['name']}" + (f"  {tilde(s['folder'] or '?')}  {s['status'] or ''}".rstrip() if "folder" in s else ""))
+    if not found:
+        print("  no background session runs")
+    return 0
+
+
+def word(text):
+    if not re.fullmatch(r"\w[][\w.:-]*", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is no name")
+    return text
+
+
 def main():
     p = argparse.ArgumentParser(prog="claude-account", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = p.add_subparsers(dest="command", required=True)
@@ -207,6 +331,9 @@ def main():
     account = ["--account"], {"choices": list(ACCOUNTS), "help": "this one, if it is allowed, whatever is left of it"}
     as_json = ["--json"], {"action": "store_true"}
     command(pick, "the account for a session in DIR, and why", folder, account, as_json)
+    command(start, "start a background session there", folder, (["--name"], {"required": True, "type": word}),
+            (["--model"], {"type": word}), account, (["prompt"], {"metavar": "-- PROMPT"}))
+    command(status, "what is left of both accounts, and their running background sessions", as_json)
     a = p.parse_args()
     try:
         return a.function(a)
