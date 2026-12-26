@@ -162,7 +162,7 @@ class Folders:
     def __init__(self, names, home, temps=TEMPS, session="", transcript=""):
         self.session, self.transcript, self.left = session, transcript, {}
         self.names, self.home, self.temps = names, home, [norm(os.path.realpath(t)) for t in temps]
-        self.repositories, self.classes = {}, {}
+        self.repositories, self.classes, self.inner = {}, {}, {}
 
     def temporary(self, path):
         path = norm(path)
@@ -339,6 +339,14 @@ class Folders:
                     todo.append((child, level + 1))
         return None
 
+    def closed_children(self, folder):
+        """The closed repositories directly in a folder."""
+        if folder not in self.inner:
+            repositories = [name for name in self.children(folder)[:500] if os.path.lexists(os.path.join(folder, name, ".git"))]
+            classes = [(name, self.of(os.path.join(folder, name))) for name in repositories]
+            self.inner[folder] = [(name, found) for name, found in classes if self.closed(found[0], found[1])]
+        return self.inner[folder]
+
     def closed(self, kind, root):
         return kind in ("work", "neither") or kind == "unnamed" and self.private_matter(root)
 
@@ -452,12 +460,9 @@ class Session:
             else:
                 return kind, spelled, None
         if not self.work and not self.folders.around(base):
-            for name in self.folders.children(base)[:500]:
-                child = os.path.join(base, name)
-                if fnmatch.fnmatchcase(norm(name), rest[0]) and os.path.lexists(os.path.join(child, ".git")):
-                    found = self.folders.of(child)
-                    if self.folders.closed(found[0], found[1]):
-                        return found
+            for name, found in self.folders.closed_children(base):
+                if fnmatch.fnmatchcase(norm(name), rest[0]):
+                    return found
         return place
 
     def owner(self, text, anywhere=False):
@@ -776,7 +781,7 @@ class Parser:
                     break
                 self.at += 2
                 command.nested.append(self.script(")"))
-                out.append(UNKNOWN)
+                out.append("/dev/fd/9")
             elif c == "(":
                 text = "".join(out)
                 if text.endswith("="):
@@ -834,7 +839,7 @@ class Parser:
                 stop += 2 if self.text[stop] == "\\" else 1
             command.nested.append(Parser(self.text[self.at:stop].replace("\\`", "`")).script())
             self.at = stop + 1
-            return UNKNOWN
+            return output(command.nested[-1])
         if c != "$":
             return quote(c) if quoted else c
         if self.peek(2) == "((":
@@ -846,7 +851,7 @@ class Parser:
         if self.peek() == "(":
             self.at += 1
             command.nested.append(self.script(")"))
-            return UNKNOWN
+            return output(command.nested[-1])
         if self.peek() == "{":
             start, level = self.at + 1, 0
             while True:
@@ -876,12 +881,26 @@ class Parser:
         return f"\ue002{match[0]}\ue003" if match[0][0].isalpha() or match[0][0] == "_" else UNKNOWN
 
 
+def output(items):
+    """What $(...) becomes: known roughly for the two commands that often name a folder."""
+    words = [w for w, _ in items[0].words] if len(items) == 1 and isinstance(items[0], Command) else []
+    if words == ["pwd"]:
+        return "\ue002PWD\ue003"
+    if words[:1] == ["mktemp"] and "-p" not in words and all(w.startswith(("-", "/tmp/")) or "/" not in w for w in words):
+        return "/tmp/" + UNKNOWN
+    return UNKNOWN
+
+
 def quote(text):
     return re.sub(r"[*?\[\]{}]", lambda m: chr(QUOTED + ord(m[0])), text)
 
 
 def plain(text):
     return re.sub("[\ue100-\ue1ff]", lambda m: chr(ord(m[0]) - QUOTED), text)
+
+
+def fill(word, stands, value):
+    return plain(word).replace(stands, value) if stands in plain(word) else word
 
 
 def braces(text):
@@ -969,7 +988,7 @@ class Shell:
     def path(self, path, mode="use", depth=None, cwd=None):
         path = plain(path)
         cwd = cwd or self.cwd
-        if not path or path[0] == UNKNOWN or "\n" in path or "\0" in path or len(path) > 1000:
+        if not path or "\n" in path or len(path) > 1000:
             return
         if path[0] not in "/~":
             if not cwd:
@@ -1038,7 +1057,7 @@ class Shell:
         if first in ("for", "select", "foreach"):
             values = [w for text, _ in raw[3:] for w in self.expand(text)]
             for value in values:
-                if "/" in value or GLOB.search(value):
+                if value[:1] != UNKNOWN and ("/" in value or GLOB.search(value)):
                     self.path(value)
             if len(raw) > 1:
                 self.vars[raw[1][0]] = values[:200] or [UNKNOWN]
@@ -1076,7 +1095,7 @@ class Shell:
                     break
                 argv = argv[argv.index("--") + 1:]
                 continue
-            valued = VALUED.get(wrapper, "").split()
+            valued, stands = VALUED.get(wrapper, "").split(), None
             while argv:
                 if wrapper == "env" and ASSIGNMENT.fullmatch(argv[0]):
                     name, value = ASSIGNMENT.fullmatch(argv.pop(0)).groups()
@@ -1087,6 +1106,8 @@ class Shell:
                     if option == "--":
                         break
                     value = argv.pop(0) if option in valued and argv else ""
+                    if wrapper == "xargs" and option[:2] in ("-I", "-J", "-i"):
+                        stands = value or option[2:] or "{}"
                     if wrapper == "env" and (value == "CLAUDE_CONFIG_DIR" or option in ("-i", "-uCLAUDE_CONFIG_DIR")):
                         config = None
                     elif wrapper == "env" and option == "-C":
@@ -1096,8 +1117,9 @@ class Shell:
                     if wrapper in ("timeout", "gtimeout") and argv and re.fullmatch(r"[\d.]+[smhd]?", argv[0]):
                         argv.pop(0)
                     break
-            if wrapper in ("xargs", "parallel"):
-                argv = [a.replace("{}", UNKNOWN) for a in argv]
+            if wrapper in ("xargs", "parallel") and argv:
+                stands = stands or ("{}" if wrapper == "parallel" else None)
+                argv = [fill(a, plain(stands), UNKNOWN) for a in argv] if stands else argv + [UNKNOWN]
         if not argv:
             return
         program, args = os.path.basename(plain(argv[0])), argv[1:]
@@ -1105,6 +1127,8 @@ class Shell:
 
         if program in ("cd", "pushd", "chdir"):
             target = next((a for a in args if not a.startswith("-")), "~" if not args else UNKNOWN)
+            if not target:
+                return
             self.path(target)
             if target[0] == UNKNOWN or GLOB.search(target):
                 self.cwd = None
@@ -1177,7 +1201,7 @@ class Shell:
         if program in ("git", "tar", "make", "gmake", "ninja", "bsdtar") and "-C" in args[:-1]:
             folder = args[args.index("-C") + 1]
             self.path(folder)
-            if folder[0] != UNKNOWN and (cwd or folder[0] in "/~"):
+            if folder and folder[0] != UNKNOWN and (cwd or folder[0] in "/~"):
                 base = os.path.join(cwd or "/", re.sub("^~(?=/|$)", session.home, plain(folder)))
         if program == "git":
             rest = list(args)
@@ -1207,9 +1231,10 @@ class Shell:
                 self.path(path, "search", depth)
             run = next((i for i, a in enumerate(args) if a.startswith("-exec") or a.startswith("-ok")), None)
             if run is not None:
-                tail = [UNKNOWN if a == "{}" else a for a in itertools.takewhile(lambda a: a not in (";", "+"), args[run + 1:])]
-                if tail:
-                    self.execute(tail, [])
+                tail = list(itertools.takewhile(lambda a: a not in (";", "+"), args[run + 1:]))
+                for path in (paths or ["."]) if tail else []:
+                    found = path if depth is None else path + "/" + UNKNOWN  # with no depth all below it was judged above
+                    self.execute([fill(a, "{}", found) for a in tail], [])
             if not paths and cwd:
                 self.path(cwd, "search", depth)
             return

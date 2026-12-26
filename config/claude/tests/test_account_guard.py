@@ -475,6 +475,29 @@ class Shell(Case):
         ))
         self.allowed(self.bash("git clone https://github.com/Acme-Corp/x", start=self.app, account=WORK))
 
+    def test_a_path_that_begins_with_something_unknown(self):
+        code = self.home / "Code"
+        self.all_refused((
+            "ls | while read d; do git -C \"$d\" log; done", "for d in $(ls); do cat $d/README.md; done",
+            "for d in $(ls); do (cd $d && git log); done", "ls | xargs -I{} git -C {} log", "ls | xargs -I% cat %/now.md",
+            "ls | xargs cat", "ls | xargs -n1 du -sh", "f() { cat $1; }; f acme/x", "cat < $x", "grep x $(ls)",
+        ), start=code)
+        self.all_refused(("cd ~/Code; ls | while read d; do git -C \"$d\" log; done", "(cd ~/Code && ls | xargs cat)"))
+        self.all_allowed(("ls | xargs echo", "ls | xargs", "for i in $(seq 3); do echo $i; done",
+                          "for d in $(ls); do echo $d; done"), start=code)
+
+    def test_something_unknown_in_ordinary_folders(self):
+        plans = self.home / "plans"  # a folder of repositories
+        for name, remotes in ("a", ()), ("b", ("https://github.com/someone/b",)):
+            self.repo("plans/" + name, *remotes)
+        for folder in self.own, plans, self.home / "notes", self.scratch, self.home:
+            self.all_allowed(("for f in *; do cat \"$f\"; done", "ls | while read f; do cat \"$f\"; done", "ls | xargs cat",
+                              "cat $(git ls-files)", "for f in $(ls); do sed -n 1p $f/now.md; done"), start=folder)
+        self.all_allowed(("find ~/Code/own -name x -exec cat {} \\;", "find own diary -name x -exec grep y {} +",
+                          "t=$(mktemp -d); ls > $t/x; cat $t/x", "f=`mktemp`; cat $f", "cat $(mktemp)"),
+                         start=self.home / "Code")
+        self.refused(self.bash("find ~/Code -maxdepth 1 -exec cat {}/now.md \\;"))
+
     def test_command_injected_by_a_skill(self):
         for command, answer in ("cat ~/Code/acme/x", self.refused), ("git status", self.allowed):
             answer(self.judge({"hook_event_name": "PreSkillShellCommand", "tool_name": "Bash",
