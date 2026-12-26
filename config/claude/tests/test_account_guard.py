@@ -876,11 +876,18 @@ class Shell(Case):
             f"import re\np = 'now.md'\ns = open(p).read()\nassert s.count('a') == 1, 'b'\nopen(p, 'w').write(re.sub('a', '{note}', s))",
             f"from pathlib import Path\nPath('now.md').write_text(Path('a.md').read_text().replace('a', '{note}'))",
             f"with open('now.md', 'a') as f:\n    f.write('{note}')\nprint(len('x'))",
-            f"def put(s, a, b):\n    return s.replace(a, b)\nopen('x', 'w').write(put(open('x').read(), 'a', '{note}'))")])
+            f"def put(s, a, b):\n    return s.replace(a, b)\nopen('x', 'w').write(put(open('x').read(), 'a', '{note}'))",
+            f"p='a.md'; s=open(p).read()\nopen(p,'w').write(s + '{note}')\np='b.md'; s=open(p).read()\nopen(p,'w').write(s + '{note}')",
+            f"s = open('now.md').read()\ndef line(start, new):\n    global s\n    a = s.index(start)\n    s = s[:a] + new\n"
+            f"line('x', '{note}')\nopen('now.md', 'w').write(s)")])
         self.allowed(self.bash(f"python3 -c \"open('x', 'w').write('{note}')\""))
         self.all_refused([f"python3 - <<'E'\nnote = '{note}'\n{code}\nE" for code in (
             "print(open('../acme/app/now.md').read())", "p = '../acme/app/now.md'\nprint(open(p).read())", "print(open(note[4:17]).read())",
-            "for p in ['a', '../acme/x']:\n    print(open(p).read())", "p = 'a'\np = note[4:]\nopen(p)", "f = open\nf('a')", "import os\nos.listdir('a')",
+            "for p in ['a', '../acme/x']:\n    print(open(p).read())", "p = 'a'\np = note[4:]\nopen(p)", "p = 'a'\nprint(open(p).read())\np = '../acme/app/now.md'\nprint(open(p).read())",
+            "p = '../acme/x'\nprint(open(p).read())\np = 'a'", "p = '../'\np += 'acme/x'\nopen(p)", "p = 'a'\nfor p in [note]: open(p)",
+            "p = 'a'\np = q = note\nopen(p)", "p = 'a'\ndef f(p): open(p)\nf(note)", "p = 'a'\nif (p := note): open(p)", "p = 'a'\np, q = note, 1\nopen(p)",
+            "p = 'a'\ndef f():\n    global p\n    p = note[4:]\nf()\nopen(p)", "p = 'a'\np = 0\nopen(p)", "p = 'a'\np: str = note\nopen(p)",
+            "def f():\n    global open\n    open = print\nf()", "f = open\nf('a')", "import os\nos.listdir('a')",
             "import subprocess", "eval('1')", "__import__('os')", "getattr(note, 'x')", "from pathlib import Path\nPath('..').glob('*')",
             "from pathlib import Path\nprint((Path('..') / 'acme').read_text())", "import pathlib\npathlib.os.system('ls')", "exec(note)",
             "(lambda f: f('a'))(open)", "print(map(open, ['a']))", "@open\ndef f(): pass", "open(*['a'])", "open(file='a')", "import re as open2, os",
@@ -890,6 +897,23 @@ class Shell(Case):
             "from pathlib import Path\np = Path('a')\np.write_text('')", "import pathlib\nprint(pathlib.Path('../acme/x').read_text())")])
         self.all_refused(("python3 - <<E\nprint('$(cat ~/Code/acme/x)')\nE", "python3 -c \"print('$x ~/Code/acme/x')\""))
         self.refused(self.bash(f"python3 - <<'E'\nopen('{self.home}/notes/a', 'w').write('~/x')\nE", self.app, WORK), "outside")
+
+    def test_python_that_edits_a_program(self):
+        """A program that now names a closed folder may be written, as by Write, but not run by the same command."""
+        edit = "python3 -I - <<'E'\np='%s'; s=open(p).read()\nopen(p,'w').write(s + 'ls ~/Code/acme')\nE\n"
+        self.all_allowed([edit % "tools/x.py" + then for then in (
+            "git diff --stat", "git add -A && git commit -qm x; git push", "wc -l tools/x.py | sort", edit % "now.md", "cd .. && cat x; echo done",
+            "python3 -c \"print(len('x'))\"")])
+        self.allowed(self.bash("git -C ~/Code/own status; " + edit % "tools/x.py"))
+        self.all_allowed([edit % name + "python3 -I tools/y.py; make test" for name in ("now.md", "notes/a.txt")])
+        self.all_refused([edit % "tools/x.py" + then for then in (
+            "python3 -I tools/x.py", "zsh tools/x.py", "./tools/x.py", "tools/cat x", "make test", "python3 -m unittest", ". tools/x.py", "source tools/x.py",
+            "x=$(python3 tools/x.py)", "find . -name 'x*' -exec sh {} ';'", "echo x | xargs python3 tools/x.py", "python3 - <<'E'\nimport tools.x\nE",
+            "python3 -c 'import tools.x'", "timeout 5 python3 tools/x.py", "git bisect run tools/x.py", "git bisect run status", "git -c core.pager=tools/x.py log",
+            "python3 - <<E\n$x\nE", "python3 -c \"print('$x')\"",
+            "python3 tools/x.py <<'E'\nprint(1)\nE", "trap 'sh tools/x.py' EXIT", "$run", "f")])
+        self.refused(self.bash("f() { python3 tools/x.py; }\n" + edit % "tools/x.py" + "f"))
+        self.refused(self.bash(edit % "tools/x.py" + edit % "now.md" + "sh tools/x.py"), "work only")
 
     def test_unreadable_command(self):
         self.refused(self.bash("echo 'oops ~/Code/acme/app/now.md"))

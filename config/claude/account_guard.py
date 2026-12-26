@@ -471,6 +471,7 @@ class Session:
         self.may_read = [] if self.work else [owner for owner, folder in names.readers if all(
             any(under(p, folder) for p in place) for place in places)]
         self.settings_read = self.stranger = False  # in this command: a may-read line used; an owner only known at run time
+        self.program_written, self.programs = None, []  # the refusal spared to a text that went into a program; what this command runs
         self.allow(self.start)
         self.origin = starts[0]
 
@@ -622,6 +623,8 @@ class Session:
             command = given.get("command")
             if isinstance(command, str) and not (not self.work and self.clean_start(command)):
                 Shell(self).run_text(command)
+            if self.program_written and any(text is None or files_of_text_edit(plain(text)) is None for text in self.programs):
+                raise self.program_written
             if self.settings_read and self.stranger:
                 raise Refused(f"this command reads settings or lists of a work-only owner ({', '.join(self.may_read)}) and also calls gh or git "
                               "for an owner only known when it runs. Write that owner out, or leave the call out; only settings may be "
@@ -1116,10 +1119,13 @@ def files_of_text_edit(code):
     on_file = {id(n.value) for n in nodes if isinstance(n, ast.Attribute) and n.attr in ("read_text", "write_text")}
     stored = [n.id for n in nodes if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)] + [
         n.arg for n in nodes if isinstance(n, ast.arg)] + [n.name for n in nodes if isinstance(n, (ast.FunctionDef, ast.ExceptHandler)) and n.name]
-    texts = {n.targets[0].id: n.value.value for n in nodes if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
-             and len(n.targets) == 1 and isinstance(n.value, ast.Constant) and stored.count(n.targets[0].id) == 1}
+    texts = {}  # what a name can stand for, if nothing but written-out values are ever put into it
+    for n in nodes:
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant):
+            texts.setdefault(n.targets[0].id, []).append(n.value.value)
+    texts = {name: values for name, values in texts.items() if len(values) == stored.count(name)}
     known = TEXT_CALLS | set(stored)
-    if known & {"open", "Path", "pathlib"} or any(isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef, ast.Global, ast.Nonlocal, ast.Starred))
+    if known & {"open", "Path", "pathlib"} or any(isinstance(n, (ast.ClassDef, ast.AsyncFunctionDef, ast.Nonlocal, ast.Starred))
                                                  or getattr(n, "decorator_list", None) or isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div)
                                                  or type(n).__name__.startswith("Match") for n in nodes):
         return None
@@ -1141,16 +1147,16 @@ def files_of_text_edit(code):
                 continue
             openers.add(id(called))
             first = node.args[0] if node.args else None
-            path = first.value if isinstance(first, ast.Constant) else texts.get(first.id) if isinstance(first, ast.Name) else None
+            paths = [first.value] if isinstance(first, ast.Constant) else texts.get(first.id, []) if isinstance(first, ast.Name) else []
             modes = node.args[1:2] + [k.value for k in node.keywords if k.arg == "mode"]
             is_open = isinstance(called, ast.Name) and called.id == "open"
             if not is_open and (len(node.args) != 1 or id(node) not in on_file):
                 return None  # Path.replace moves a file, Path(a, b) joins
-            if not isinstance(path, str) or any(k.arg not in ("mode", "encoding", "errors", "newline") for k in node.keywords):
+            if not paths or not all(isinstance(path, str) for path in paths) or any(k.arg not in ("mode", "encoding", "errors", "newline") for k in node.keywords):
                 return None
             reads = is_open and all(
                 isinstance(m, ast.Constant) and not set(str(m.value)) & set("wax+") for m in modes)
-            files.append((path, not reads))
+            files += [(path, not reads) for path in paths]
     for node in nodes:
         if isinstance(node, ast.Attribute) and node.attr not in TEXT_METHODS or isinstance(node, ast.Name) and isinstance(
                 node.ctx, ast.Load) and node.id not in known and id(node) not in openers:
@@ -1292,12 +1298,18 @@ def without_values(args, valued):
     return [a for i, a in enumerate(args) if not a.startswith("-") and (not i or args[i - 1] not in valued)]
 
 
-def git_hides_owner(args, cwd):
-    """Whether this git call goes over the network to an owner only known at run time."""
+def git_words(args):
+    """The options before git's verb, the verb, and what follows it."""
     at = 0
     while at < len(args) and args[at].startswith("-"):
         at += 2 if args[at] in ("-C", "-c", "--git-dir", "--work-tree") else 1
-    verb, rest, somewhere = "".join(args[at:at + 1]), args[at + 1:], not cwd or any(UNKNOWN in a for a in args[:at])
+    return args[:at], "".join(args[at:at + 1]), args[at + 1:]
+
+
+def git_hides_owner(args, cwd):
+    """Whether this git call goes over the network to an owner only known at run time."""
+    before, verb, rest = git_words(args)
+    somewhere = not cwd or any(UNKNOWN in a for a in before)
     if verb in ("submodule", "archive", "remote"):
         local = verb == "archive" and not any(a.startswith("--remote") for a in rest) or verb == "remote" and rest[:1] not in (
             ["add"], ["set-url"], ["update"], ["show"], ["prune"])
@@ -1357,6 +1369,9 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 CODE = re.compile(r"(python|node|ruby|perl|php|deno|bun|osascript|swift|lua|tclsh|pypy|ipython|Rscript)[\d.]*$")
 SILENT = {"echo", "printf", "print", ":", "true", "false", "exit", "return", "sleep", "kill", "wait", "[", "[[", "test", "alias",
           "set", "shift", "trap", "type", "which", "ssh", "say", "break", "continue", "read", "function", "whence", "setopt"}
+RUNS_NOTHING = SILENT - {"alias", "trap", "function"} | {
+    "cd", "pushd", "popd", "git", "gh", "cat", "head", "tail", "wc", "grep", "rg", "ls", "diff", "sed", "sort", "uniq", "cut", "tr", "stat", "date",
+    "jq", "find", "cp", "mv", "rm", "mkdir", "touch", "chmod", "shasum", "pwd", "basename", "dirname"}
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "fi", "done", "esac", "time", "coproc"}
 WRAPPERS = {"sudo", "env", "nohup", "nice", "command", "exec", "caffeinate", "stdbuf", "setsid", "doas", "builtin", "noglob",
             "nocorrect", "timeout", "gtimeout", "xargs", "lease", "mise", "parallel", "gtime", "script", "unbuffer", "arch"}
@@ -1422,6 +1437,7 @@ MESSAGE = {"git": {"-m", "--message", "--trailer", "--author", "--grep", "-S", "
 GIT_REMOTE = {"clone", "fetch", "pull", "push", "remote", "ls-remote", "submodule", "archive", "bundle"}
 GIT_READS = {"log", "show", "diff", "status", "blame", "grep", "rev-parse", "ls-files", "cat-file", "ls-remote", "describe",
              "merge-base", "rev-list", "shortlog", "ls-tree", "name-rev", "for-each-ref", "check-ignore", "var", "version", "help"}
+GIT_RUNS_NOTHING = GIT_READS | {"add", "commit", "push", "fetch", "pull", "switch", "checkout", "restore", "stash", "branch", "tag", "rm", "mv", "worktree"}
 WALKS = re.compile(r"\bwalk|glob|listdir|scandir|iterdir|readdir|\*\*|subprocess|os\.system|grep|\bfind\b|Dir\[|exec")
 WRITING = re.compile(r"['\"][waxr]\+?b?['\"]\s*\)|\bwrite|copy|move|rename|remove|unlink|mkdir|rmtree|symlink|makedirs")
 ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=(.*)", re.S)
@@ -1499,15 +1515,18 @@ class Shell:
                 re.sub("^~", self.session.home, path), self.session.home) else mode)
 
     def python(self, text):
-        """As code, but what only edits text in named files is judged by these files and not by what the text says."""
+        """As code, but what only edits text in named files is judged by these files and not by what the text says;
+        unless the text goes into a program and the same command runs one."""
         try:
             self.code(text)
-        except Refused:
+        except Refused as refusal:
             files = None if isinstance(text, Expanded) or UNKNOWN in text else files_of_text_edit(plain(text))
             if files is None:
                 raise
             for path, writes in files:
                 self.path(path, "write" if writes else "use")
+                if writes and not path.endswith((".md", ".txt")):
+                    self.session.program_written = refusal
 
     def argument(self, word, mode="use", cwd=None, depth=None):
         self.session.owner(plain(word))
@@ -1626,6 +1645,7 @@ class Shell:
             return
         program, args = os.path.basename(plain(argv[0])), argv[1:]
 
+        self.note_program(argv, program, args, heres)
         if program in ("cd", "pushd", "chdir"):
             target = next((a for a in args if not a.startswith("-")), "~" if not args else UNKNOWN)
             if not target:
@@ -1679,6 +1699,18 @@ class Shell:
                     args = args[:i] + args[i + 2:]
                     break
         self.arguments(program, args, cwd)
+
+    def note_program(self, argv, program, args, heres):
+        """Remembers what may run a file that this command has written: None, or the code given to Python here."""
+        if program.startswith("python") and CODE.match(program):
+            code = args[-1:] if args[-2:-1] == ["-c"] else heres
+            options = args[:-2] if code is not heres else args
+            known = code and all(re.fullmatch("-[ISuBEsP]*", a) for a in options) and not any(
+                isinstance(text, Expanded) or UNKNOWN in text for text in code)
+            self.session.programs += code if known else [None]
+        elif "/" in argv[0] or program not in RUNS_NOTHING or program == "git" and (
+                git_words(args)[1] not in GIT_RUNS_NOTHING or "-c" in git_words(args)[0]):
+            self.session.programs.append(None)
 
     def arguments(self, program, args, cwd):
         session = self.session
