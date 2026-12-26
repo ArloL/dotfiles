@@ -559,6 +559,9 @@ class Unnamed(Case):
         for first, second in (a, b), (b, a):
             self.refused(self.bash(f"cat {first}/x"), "work only")
             self.refused(self.bash(f"cat {second}/x; cat {first}/x"), "work only")
+            self.refused(self.bash(f"cat {first}/x"), "work only")
+            # what is found out about the first on the way to the second is only half the truth and must not stay
+            self.allowed(self.bash(f"cat {second}/x; touch {first}/x", self.app, WORK))
 
     def test_line(self):
         for line in "neither unnamed", "work-only unnamed", "either unnamed folder", "either unnamed ~/x":
@@ -664,6 +667,10 @@ class MayRead(Case):
                      "may-read owner github.com/someone from ~/Code/own"):
             self.list.write_text(LIST + line)
             self.refused(self.prompt(self.own), "broken")
+        self.list.write_text(LIST + "may-read owner git.acme.example/Acme-Corp from ~/Code/own\n")
+        self.refused(self.bash("gh api orgs/Acme-Corp"), "work only")  # gh api asks github.com
+        self.list.write_text(LIST + "may-read owner git.acme.example/x from ~/Code/own\nmay-read owner github.com/Acme-Corp from ~/Code/own\n")
+        self.allowed(self.bash("for r in $(gh api orgs/Acme-Corp/repos --jq '.[].full_name'); do gh api repos/$r/hooks; done"))
         self.list.write_text(LIST + "may-read owner github.com/Acme-Corp from ~/Code/acme\n")
         self.refused(self.bash("gh api orgs/Acme-Corp"), "work only")
 
@@ -895,7 +902,12 @@ class Shell(Case):
             "x = ''.__class__", "global_ = globals()", "from pathlib import Path as P\nP(note)",
             "from pathlib import Path\nPath('now.md').replace('../acme/x')", "from pathlib import Path\nPath('..', 'acme/x').read_text()",
             "from pathlib import Path\np = Path('a')\np.write_text('')", "import pathlib\nprint(pathlib.Path('../acme/x').read_text())")])
-        self.all_refused(("python3 - <<E\nprint('$(cat ~/Code/acme/x)')\nE", "python3 -c \"print('$x ~/Code/acme/x')\""))
+        self.all_refused([f"python3 - <<'E'\nnote = '{note}'\n{code}\nE" for code in (
+            "open = len\nopen('a')", "def open(x): pass\nopen('a')", "Path = len\nPath('a').read_text()", "from os import system as print\nprint('ls')",
+            "from shutil import rmtree as str\nstr('a')", "from .pathlib import Path\nPath('a').read_text()", "open('a', opener=print)",
+            "open('a', **{})", "print('a')('b')", "[print][0]('a')")])
+        self.all_refused((f"f=../acme/app/now.md; python3 - <<E\n# {note}\nprint(open('$f').read())\nE",
+                          "python3 - <<E\nprint('$(cat ~/Code/acme/x)')\nE", "python3 -c \"print('$x ~/Code/acme/x')\""))
         self.refused(self.bash(f"python3 - <<'E'\nopen('{self.home}/notes/a', 'w').write('~/x')\nE", self.app, WORK), "outside")
 
     def test_python_that_edits_a_program(self):
