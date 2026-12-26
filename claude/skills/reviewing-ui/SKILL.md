@@ -18,8 +18,8 @@ Leave the app's code alone. Commit, push or open issues only when asked. Keep wo
 3. **Newcomers.** Photograph the main tasks step by step, first start included. Give them to two fresh agents (`briefs/newcomer.md`), never forks; two per platform only where the screens differ. This runs beside step 4.
 4. **Use and measure it.** Leave half-filled forms, enter wrong and long input, go back, go offline. Measure target sizes, contrast, focus and text at 200 %. Number everything you notice in `notes.md`, without guides.
 5. **Look up.** Add to the notes where newcomers went wrong or guessed, and drop those nobody would act on: this is the most expensive step. Fresh agents search the guides for and against each note (`briefs/lookup.md`), one agent per 15 notes or so. Exactly one of them also looks for what you missed.
-6. **Write findings,** merging notes with one cause.
-7. **Challenge.** Fresh agents try to refute every finding (`briefs/challenger.md`), up to 15 each. Check their evidence, then correct, drop or keep.
+6. **Write and rate findings,** merging notes with one cause.
+7. **Challenge.** Fresh agents try to refute every finding (`briefs/challenger.md`), up to 15 each. Check their evidence, then correct, drop or keep, and multiply again.
 8. **Report.**
 
 ## What decides
@@ -37,11 +37,11 @@ Leave the app's code alone. Commit, push or open issues only when asked. Keep wo
 
 | | 10 | 5 | 2.5 | 1.6 | 1.1 |
 |---|---|---|---|---|---|
-| **Likely:** how often its users meet it | daily | weekly | monthly | once, as at setup | hardly ever |
-| **Bad:** how much better that moment would be without it | loses work or data | can't finish, or is misled unnoticed | wrong turn or wait | hesitates | looks |
+| **Likely:** how often those it affects run into it | daily | weekly | monthly | once, as at setup | hardly ever |
+| **Bad:** how much better that moment would be without it | loses data, or work that is long to redo | can't finish, or is misled unnoticed | wrong turn, wait or a little retyping | hesitates | looks |
 | **Easy:** the fix, with its tests and what it could break | a line | one place | several places | a new part | a redesign |
 
-Rate for the app's users as its docs describe them; where they don't, some use large text or a screen reader. *Likely* means running into the trouble, not seeing the screen. Split a finding with several troubles. Multiply the three with a script; the product is the rank, highest first, and on a tie the worse one goes first. How a finding is known stays beside it in words, and what newcomers only predicted is checked before anyone fixes it. A fix that changes what the owner decided keeps its rank and is marked *yours to say*.
+Rate for the app's users as its docs describe them; where they don't, some use large text or a screen reader, and a trouble only they have is rated for them. Seeing the screen isn't yet running into the trouble. Split a finding whose troubles need separate fixes. Multiply the three with a script; the product is the rank, highest first, and on a tie the worse one goes first. How a finding is known stays beside it in words, and what newcomers only predicted is checked before anyone fixes it. A fix that changes what the owner decided keeps its rank and is marked *yours to say*; deliberate departures from a guide aren't rated.
 
 ## Report
 
