@@ -118,13 +118,39 @@ class Pick(Case):
 
     def test_work_only_waits_for_work(self):
         self.reading("private", 0, 0)
-        self.reading("work", 90, 10, h5_in=2 * HOUR)
+        self.reading("work", 99, 10, h5_in=2 * HOUR)
         code, answer = self.pick(self.firm)
         self.assertEqual((code, answer["account"], answer["wait_for"], answer["wait_until"]), (75, None, "work", T0 + 2 * HOUR))
 
+    def test_with_little_left_everywhere_the_most_of_the_five_hours_wins(self):
+        self.reading("private", 85, 10, d7_in=10 * HOUR)  # 9 an hour, but only 15 % of the five hours
+        self.reading("work", 10, 96)
+        code, answer = self.pick(self.mine)
+        self.assertEqual((code, answer["account"], answer["case"]), (0, "work", "rest"))
+        self.assertIn("little left", answer["why"])
+
+    def test_the_rest_is_used_up_to_99_percent(self):
+        self.reading("private", 98, 98)
+        self.reading("work", 10, 99)
+        self.assertEqual(self.pick(self.mine)[1]["account"], "private")
+        self.reading("private", 99, 98, ago=0)
+        self.assertEqual(self.pick(self.mine)[0], 75)
+
+    def test_room_goes_before_the_rest(self):
+        self.reading("private", 80, 94)
+        self.reading("work", 0, 95)
+        answer = self.pick(self.mine)[1]
+        self.assertEqual((answer["account"], answer["case"]), ("private", "room"))
+
+    def test_an_old_reading_is_said(self):
+        self.reading("private", 10, 10, ago=HOUR - 60)
+        self.assertNotIn("ago", self.pick(self.mine)[1]["why"])
+        self.time += 40 * 60
+        self.assertIn("read 1 h 39 min ago", self.pick(self.mine)[1]["why"])
+
     def test_no_room_names_the_first_to_have_some(self):
-        self.reading("private", 90, 99, h5_in=HOUR, d7_in=50 * HOUR)  # the week counts
-        self.reading("work", 90, 10, h5_in=3 * HOUR)
+        self.reading("private", 99, 99, h5_in=HOUR, d7_in=50 * HOUR)  # the week counts
+        self.reading("work", 99, 10, h5_in=3 * HOUR)
         code, answer = self.pick(self.mine)
         self.assertEqual((code, answer["wait_for"], answer["wait_until"]), (75, "work", T0 + 3 * HOUR))
         self.assertIn("work", self.run_it("pick", self.mine)[1])
@@ -272,6 +298,21 @@ class Status(Case):
         self.assertNotIn("firm", out)
         self.assertNotIn("moved", out)
 
+    def test_a_folder_for_neither_account(self):
+        """The guard's class; its line in the list is the guard's matter."""
+        closed = self.home / "closed"
+        closed.mkdir()
+        self.session("work", "closed-direction", closed)
+        judge, of = account.guard.judge, account.guard.Folders.of
+        with mock.patch.object(account.guard, "judge", lambda e, *rest: "closed to both" if e["cwd"] == str(closed) else judge(e, *rest)), \
+                mock.patch.object(account.guard.Folders, "of", lambda f, p: ("neither", p, None) if p == str(closed) else of(f, p)):
+            code, answer = self.pick(closed)
+            self.assertEqual((code, answer["account"], answer["why"]), (2, None, "closed to both"))
+            self.assertEqual(self.run_it("start", closed, "--name", "x", "--account", "work", "--", "x")[0], 2)
+            self.assertFalse(Path(f"{self.claude}.log").exists())
+            self.assertNotIn("closed", self.run_it("status", **self.INSIDE)[1])
+            self.assertIn("closed-direction", self.run_it("status")[1])
+
     def test_a_session_on_work_sees_the_names(self):
         out = self.run_it("status", CLAUDECODE="1", CLAUDE_CONFIG_DIR=str(self.config["work"]))[1]
         self.assertIn("firm-direction", out)
@@ -367,7 +408,7 @@ class Start(Case):
 
     def test_no_room_starts_nothing(self):
         for name in "private", "work":
-            self.reading(name, 90, 40, ago=0)
+            self.reading(name, 99, 40, ago=0)
         self.assertEqual((self.start(self.mine)[0], self.called()), (75, None))
 
     def test_a_session_may_not_do_what_the_guard_refuses_it(self):
