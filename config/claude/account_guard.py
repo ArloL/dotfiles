@@ -300,7 +300,7 @@ class Folders:
         return found
 
     def of_repository(self, repository, depth=0):
-        """neither, work, either or unnamed, and for unnamed the line that would name it."""
+        """neither, work, either, ordinary (temporary, no remote) or unnamed, and for unnamed the line that would name it."""
         places = {norm(os.path.realpath(p)) for p in (repository.folder, repository.main)}
         if any(under(p, f) for p in places for f in self.names.folders["neither"]):
             return "neither", None
@@ -328,6 +328,8 @@ class Folders:
             return "unnamed", strangers[0]
         if repository.remotes or any(under(p, f) for p in places for f in self.names.folders["either"]):
             return "either", None
+        if all(self.temporary(p) for p in places):
+            return "ordinary", None
         return "unnamed", f"either folder {self.tilde(repository.main)}"
 
     def of(self, path):
@@ -1127,11 +1129,51 @@ SEARCH = {"rg", "ag", "ack", "fd", "find", "tree", "du", "tar", "zip", "rsync", 
 RECURSIVE_FLAG = {"grep": "rR", "egrep": "rR", "fgrep": "rR", "ggrep": "rR", "ls": "R", "gls": "R", "cp": "rRa", "scp": "r",
                   "rm": "rR", "chmod": "R", "chown": "R", "diff": "r", "zgrep": "rR", "wc": "", "eza": "TR"}
 PATTERN_FIRST = {"grep", "egrep", "fgrep", "ggrep", "zgrep", "rg", "ag", "ack", "fd", "sed", "gsed", "awk", "gawk", "jq", "yq"}
-GREP_VALUES = {"-A", "-B", "-C", "-m", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--context", "--color"}
+# Options whose value is the next word, in every grep here: not --color and --context, which need a "="
+GREP_VALUES = {"-A", "-B", "-C", "-m", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--after-context", "--before-context",
+               "--max-count", "--directories", "--devices", "--binary-files", "--label"}
 TAKES_VALUE = {**dict.fromkeys(("grep", "egrep", "fgrep", "ggrep", "zgrep"), GREP_VALUES),
                "rg": {"-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", "-m", "--max-count", "-j", "--sort",
-                      "--sortr", "-d", "--max-depth", "-M", "--max-columns", "-r", "--replace", "--color", "-E", "--context"},
+                      "--sortr", "-d", "--max-depth", "-M", "--max-columns", "-r", "--replace", "--color", "-E", "--context",
+                      "--after-context", "--before-context", "--threads", "--encoding", "--colors", "--engine", "--max-filesize",
+                      "--type-add", "--type-clear", "--context-separator", "--path-separator"},
                "fd": {"-E", "--exclude", "-e", "--extension", "-t", "--type", "-d", "--max-depth", "-j"}}
+FIND_FLAGS = re.compile(r"-([HLPEXxs]+|O\d|print0?|ls|prune|delete|empty|quit|true|false|depth|d|xdev|mount|o|or|a|and|not|follow|daystart"
+                        r"|executable|readable|writable|nouser|nogroup|noleaf|hidden|nohidden|unique|warn|nowarn|status|exclude|-)$")
+
+
+def takes_next(program, arg):
+    """Whether the next word is this option's value, also for the last of several letters: -rnA 3."""
+    valued = TAKES_VALUE.get(program, ())
+    if arg in valued or not re.fullmatch(r"-[A-Za-z]{2,}", arg):
+        return arg in valued
+    first = next((i for i, letter in enumerate(arg) if "-" + letter in valued or letter in "ef"), None)
+    return first == len(arg) - 1 and arg[-1] not in "ef"
+
+
+def find_words(args):
+    """The folders and the expression of a find command. Claude Code's find takes folders anywhere, BSD's also after -f."""
+    paths, rest, at = [], [], 0
+    while at < len(args):
+        word, start = plain(args[at]), at
+        at += 1
+        if word in ("-exec", "-execdir", "-ok", "-okdir"):
+            while at < len(args) and args[at] not in (";", "+"):
+                at += 1
+            at += 1
+        elif word == "-f":
+            paths += args[at:at + 1]
+            at += 1
+            continue
+        elif not word.startswith("-") and word not in ("(", ")", "!", ","):
+            paths.append(args[start])
+            continue
+        elif word.startswith("-") and not FIND_FLAGS.match(word):
+            at += 1
+        rest += args[start:at]
+    return paths, rest
+
+
 IN_CWD = {"rg", "ag", "ack", "fd", "tree", "du", "grep", "egrep", "fgrep", "ggrep", "ls", "gls", "find", "gfind", "tokei",
           "cloc", "scc", "ctags"}
 WRITES_ALL = {"touch", "mkdir", "rm", "rmdir", "chmod", "chown", "truncate", "tee", "unlink", "mv", "shred", "patch"}
@@ -1429,7 +1471,7 @@ class Shell:
 
         valued, kept = TAKES_VALUE.get(program, ()), []
         for i, arg in enumerate(args if valued else ()):
-            if arg not in valued and (not i or args[i - 1] not in valued):
+            if not takes_next(program, arg) and (not i or not takes_next(program, args[i - 1])):
                 kept.append(arg)
         args = kept if valued else args
         if program in PATTERN_FIRST and not {"-e", "-f", "--files", "--regexp", "--file"} & set(args):
@@ -1439,14 +1481,14 @@ class Shell:
             if index is not None:
                 args = args[:index] + args[index + 1:]
         if program in ("find", "gfind"):
-            while args and re.fullmatch(r"-[HLPEXxs]+", args[0]):
+            paths, args = find_words(args)
+            while args and re.fullmatch(r"-([HLPEXxs]+|O\d|-)", args[0]):
                 args = args[1:]
-            paths = list(itertools.takewhile(lambda a: not re.match(r"[-(!]", plain(a)), args))
             if "-maxdepth" in args[:-1] and args[args.index("-maxdepth") + 1].isdigit():
                 depth = int(args[args.index("-maxdepth") + 1])
             for path in paths or ["."] if cwd else paths:
                 start = re.sub("^~(?=/|$)", session.home, plain(path))
-                session.left_out = lambda _, folder, start=start: left_out_by_find(args[len(paths):], start, folder, session.home)
+                session.left_out = lambda _, folder, start=start: left_out_by_find(args, start, folder, session.home)
                 self.path(path, "search", depth)
             session.left_out = None
             run = next((i for i, a in enumerate(args) if a.startswith("-exec") or a.startswith("-ok")), None)

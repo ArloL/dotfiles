@@ -138,6 +138,23 @@ class Folders(Case):
             self.refused(self.prompt(self.stray, account), "either owner github.com/stranger", str(self.list))
             self.refused(self.prompt(self.loose, account), "either folder ~/Code/loose")
 
+    def test_temporary_repository_without_a_remote(self):
+        def temporary(name, *remotes):
+            repo = self.repo(name, *remotes)
+            return repo.rename(self.scratch / name)
+
+        for account in None, WORK:
+            self.allowed(self.prompt(temporary(f"a{account and 1}"), account))
+            self.refused(self.prompt(temporary(f"b{account and 1}", "https://github.com/stranger/x"), account), "stranger")
+        self.allowed(self.prompt(temporary("c", "https://github.com/someone/x")))
+        self.refused(self.prompt(temporary("d", "https://github.com/Acme-Corp/x")), "work only")
+        self.refused(self.prompt(temporary("e", str(self.app))), "work only")
+        self.allowed(self.bash("claude -p x", cwd=temporary("f")))
+        for name, main, refusal in ("w1", self.loose, "not named"), ("w2", self.app, "work only"):
+            tree = self.worktree(main, "trees/" + name).rename(self.scratch / name)
+            self.refused(self.prompt(tree), refusal)
+        self.refused(self.prompt(self.worktree(temporary("g"), "trees/g")), "not named")
+
     def test_no_repository(self):
         self.allowed(self.prompt(self.home / "Code/folder"))
         self.allowed(self.prompt(self.home))
@@ -584,6 +601,20 @@ class Shell(Case):
             "cd ~/Code && python3 -c \"import glob; glob.glob('*/x')\"", "docker run -v $HOME:/h x",
             "python3 -c \"import os; os.walk(os.path.expanduser('~/Code'))\"",
         ))
+
+    def test_options_and_what_follows_them(self):
+        file = "~/Code/acme/app/now.md"
+        self.all_refused([f"grep {o} {file}" for o in (
+            "--color x", "--colour x", "--context x", "--context 1 x", "-n --color -i x", "--color=never x", "-A 1 x", "-rnA 1 x", "-C1 x",
+            "--max-count 1 x", "--binary-files text x", "-e x", "-ne x", "--include a x")] + [f"rg {o} {file}" for o in (
+                "--color never x", "-A 1 x", "-nA 1 x", "--threads 1 x", "-uug '*.md' x", "--hidden x")] + [f"find {o}" for o in (
+                    "-f ~/Code/acme --", "-type f ~/Code/acme", ". -type f ~/Code/acme", ". -name x -print ~/Code/acme", "-O3 ~/Code/acme",
+                    "-D tree ~/Code/acme", "-L -s ~/Code/acme", ". ! -name x ~/Code/acme", ". -exec echo {} + ~/Code/acme")])
+        self.all_refused(("grep -rnA 3 x", "grep -r --max-count 1 x", "grep -r --after-context 1 x", "grep -r --color x", "rg -nA 3 x",
+                          "rg --threads 1 x", "rg -ug '*.md' x", "rg --encoding utf8 x"), start=self.home / "Code")
+        self.all_allowed((f"find . -path {file}", f"find . -newer x -not -path {file} -print", f"find . -exec echo {file} \\;",
+                          "find . \\( -name a -o -name b \\) -type f -size +1k -print0", "find -type f . -mtime -1",
+                          "grep --color -rnA 3 Code/acme .", f"grep --context=2 '{file}' README.md"))
 
     def test_search_that_leaves_the_closed_folders_out(self):
         for name in "far", "loose", "stray":
