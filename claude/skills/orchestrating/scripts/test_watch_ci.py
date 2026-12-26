@@ -85,9 +85,10 @@ def frame(*suites, head=None):
 
 
 def detail(name, ident, conclusion="failure", runner="GitHub Actions 1", created="2026-01-01T10:00:00Z",
-           completed="2026-01-01T10:15:00Z"):
+           completed="2026-01-01T10:15:00Z", started=None):
     return {"id": ident, "name": name, "conclusion": conclusion, "runner_name": runner,
-            "steps": [{"conclusion": "SUCCESS"}, {"conclusion": conclusion.upper()}] if runner else [], "created_at": created, "completed_at": completed}
+            "steps": [{"conclusion": "SUCCESS"}, {"conclusion": conclusion.upper()}] if runner else [], "created_at": created,
+            "started_at": started or created, "completed_at": completed}
 
 
 GREEN = frame(suite(job("linux")))
@@ -346,6 +347,16 @@ class Known(Case):
                 self.assertIn("passed over: Nightly, run 9", out)
                 self.assertLess(self.took, 120)
 
+    def test_green_workflow_is_plain_green(self):
+        self.assert_ends("GREEN", frame(suite(job("linux")), suite(job("bench", ident=61), name="Nightly", run=9)),
+                         args=("--commit", SHA, "--known", "Nightly"))
+
+    def test_workflow_listed_first_does_not_hide_a_later_one(self):
+        self.jobs(detail("linux", 11))
+        out = self.assert_ends("RED", frame(self.red, suite(job("linux", "FAILURE", 11), conclusion="FAILURE")),
+                               args=("--commit", SHA, "--known", "Nightly"))
+        self.assertIn("linux", out.splitlines()[0])
+
     def test_alone_it_says_nothing_of_the_rest(self):
         self.assert_ends("NO RUN", frame(self.red), args=("--commit", SHA, "--known", "Nightly"))
 
@@ -445,6 +456,45 @@ class NoRunner(Case):
         out = self.watch(frame(LOST), frame(suite(job("macos", "FAILURE", 21), conclusion="FAILURE")), args=self.again)
         self.assertIn("RED: macos", out)
         self.assertEqual(len(self.reruns), 1)
+
+    def rerun_by_another(self, *first, listed=None):
+        """Between two requests of one poll: the jobs listed are the second attempt's, copies of green ones among them."""
+        second = [detail("macos", 21, None, "", "2026-01-01T09:57:57Z", None),
+                  detail("windows", 22, "success", created="2026-01-01T09:57:57Z", started="2026-01-01T09:32:19Z",
+                         completed="2026-01-01T09:42:08Z")]
+        first = [detail("macos", 11, "cancelled", "", "2026-01-01T09:32:01Z", "2026-01-01T09:57:23Z"),
+                 detail("sum", 12, created="2026-01-01T09:57:23Z", started="2026-01-01T09:57:29Z",
+                        completed="2026-01-01T09:57:33Z"), *first]
+        self.jobs(*first, j11=[NOT_ACQUIRED])
+        self.rest["repos/o/r/actions/runs/7/jobs?per_page=100"] = {"jobs": second if listed is None else listed}
+        self.rest["repos/o/r/actions/runs/7/jobs?filter=all&per_page=100"] = {"jobs": first + second}
+
+    def test_rerun_by_another_is_waited_for(self):
+        going = suite(job("macos", None, 21), job("linux", ident=23), conclusion=None)
+        for listed in (None, []):
+            for args in (self.again, ("--commit", SHA)):
+                with self.subTest(listed=listed, args=args):
+                    self.rerun_by_another(listed=listed)
+                    self.assert_ends("GREEN", frame(LOST), frame(LOST), frame(going), GREEN, args=args)
+                    self.assertEqual(self.reruns, [])
+
+    def test_real_failure_before_a_rerun_by_another_is_red(self):
+        self.rerun_by_another(detail("linux", 13, created="2026-01-01T09:32:01Z", completed="2026-01-01T09:58:00Z"))
+        out = self.assert_ends("RED", frame(suite(job("macos", "CANCELLED", 11), job("sum", "FAILURE", 12),
+                                                  job("linux", "FAILURE", 13), conclusion="FAILURE")), args=self.again)
+        self.assertIn("linux", out.splitlines()[0])
+        self.assertNotIn("sum", out.splitlines()[0])
+
+    def test_a_cut_listing_is_no_rerun(self):
+        self.rerun_by_another(listed=[detail(f"x{n}", n) for n in range(100, 200)])
+        self.assert_ends("NO RUNNER", frame(LOST))
+
+    def test_real_failure_copied_into_a_later_attempt_is_red(self):
+        self.jobs(MACOS, detail("linux", 13, created="2026-01-01T10:20:00Z", started="2026-01-01T10:00:09Z",
+                                completed="2026-01-01T10:09:00Z"), j11=[NOT_ACQUIRED])
+        out = self.assert_ends("RED", frame(suite(job("macos", "CANCELLED", 11), job("linux", "FAILURE", 13),
+                                                  conclusion="FAILURE")), args=self.again)
+        self.assertIn("linux", out.splitlines()[0])
 
     def test_refused_rerun(self):
         self.rerun = {"exit": 1, "stderr": "run 7 cannot be rerun"}

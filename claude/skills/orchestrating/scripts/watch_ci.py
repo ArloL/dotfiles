@@ -118,6 +118,9 @@ class Watch:
         if real:
             return self.red(real)
         for ident in {j["run"]: 0 for j in bad}:
+            if any(j["databaseId"] in self.before.get(ident, ()) for j in bad):  # rerun by somebody else
+                self.going += [j for j in bad if j["run"] == ident]
+                continue
             line = self.no_runner(ident, [j for j in bad if j["run"] == ident])
             if line:
                 return line
@@ -154,12 +157,21 @@ class Watch:
         for run, jobs in runs.items():
             lost, others = ([(i, f) for i, f in jobs if (f["kind"] == LOST) == want] for want in (True, False))
             if lost and any(i in facts for i, _ in others):
-                times = {d["id"]: d for d in self.rest(f"actions/runs/{run}/jobs?per_page=100")["jobs"]}
+                times, first = self.times(run), lost[0][0]
+                if first not in times:  # somebody else may have rerun it since: only the newest attempt is listed
+                    whole, times = len(times) < 100, self.times(run, "filter=all&")
+                    if whole and first in times:
+                        self.before.setdefault(run, set()).update(i for i, _ in jobs)
                 for i, f in others:
-                    # `needs` creates a job only once those before it have ended, but GitHub tells no job's `needs`
-                    if i in times and any(times[i]["created_at"] >= times[x]["completed_at"] for x, _ in lost if x in times):
+                    # `needs` creates a job only once those before it have ended, but GitHub tells no job's `needs`;
+                    # a copy from an earlier attempt is created after its own start, which says nothing
+                    if i in times and any(times[x]["completed_at"] <= times[i]["created_at"] <= times[i]["started_at"]
+                                          for x, _ in lost if x in times):
                         f["kind"] = AFTER
         self.facts.update(facts)
+
+    def times(self, run, which=""):
+        return {d["id"]: d for d in self.rest(f"actions/runs/{run}/jobs?{which}per_page=100")["jobs"]}
 
     def no_runner(self, run, bad):
         """Reruns if asked to, else the line to end with."""
