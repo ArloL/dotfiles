@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +19,7 @@ SCRIPT = Path(__file__).parent.parent / "lease"
 loader = importlib.machinery.SourceFileLoader("lease", str(SCRIPT))
 lease = importlib.util.module_from_spec(importlib.util.spec_from_loader("lease", loader))
 loader.exec_module(lease)
+lease.time = types.SimpleNamespace(**vars(lease.time))  # a copy: subprocess sleeps too, and must not get the tests' sleep
 T0 = 1_800_000_000
 MINUTE = 60
 
