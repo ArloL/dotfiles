@@ -209,6 +209,21 @@ class Folders(Case):
         self.refused(self.judge({"hook_event_name": "PreCompact", "trigger": "manual"}, self.app), "work only")
         self.allowed(self.judge({"hook_event_name": "PreCompact", "trigger": "auto"}, self.own))
 
+    def test_after_the_session_moved_into_a_closed_folder(self):
+        for folder, word in (self.app, "work only"), (self.home / "Code/closed", "neither"):
+            folder.mkdir(exist_ok=True)
+            self.refused(self.prompt(self.own, cwd=folder), word)
+            self.refused(self.tool("WebSearch", cwd=folder, query="x"), word)
+            self.refused(self.tool("Read", cwd=folder, file_path=str(self.own / "a")), word)
+        self.allowed(self.prompt(self.app, WORK, cwd=self.own))
+
+    def test_attachments(self):
+        def attach(path):
+            return self.judge({"hook_event_name": "UserPromptSubmit", "prompt": "x", "attachments": [{"file_path": str(path)}]}, self.own)
+
+        self.refused(attach(self.app / "now.md"), "work only")
+        self.allowed(attach(self.own / "a"))
+
     def test_mention_in_a_prompt_reads_the_file(self):
         self.refused(self.prompt(self.own, text="see @~/Code/acme/app/now.md"))
         self.refused(self.prompt(self.own, text='see @"../acme/app/now.md"'))
@@ -255,6 +270,31 @@ class Tools(Case):
         self.allowed(self.tool("Glob", pattern="*.md", path=code))
         self.allowed(self.tool("Glob", pattern="**/*.md"))
         self.allowed(self.tool("Grep", pattern="Code/acme", path=str(self.diary)))
+
+    def test_patterns_from_above(self):
+        self.list.write_text(LIST.replace("neither folder ~/Code/closed", ""))
+        for name in "far", "loose", "stray":
+            shutil.rmtree(self.home / "Code" / name)
+        self.refused(self.tool("Glob", pattern="Code/**/now.md", path=str(self.home)), "acme")
+        self.refused(self.tool("Glob", pattern="**/app/*", path=str(self.home / "Code")), "acme")
+        self.allowed(self.tool("Glob", pattern="Code/diary/**", path=str(self.home)))
+
+    def test_pattern_that_meets_a_repository_outside_the_listed_folders(self):
+        self.repo("other/deep", "https://github.com/Acme-Corp/deep")
+        self.repo("more/strange", "https://github.com/stranger/x")
+        self.refused(self.bash("cat ~/other/*/README.md"), "work only")
+        self.refused(self.bash("cat ~/more/str*/README.md"), "not named")
+        self.allowed(self.bash("cat ~/more/x*/README.md"))
+        self.allowed(self.bash("cat ~/other/*/README.md", self.app, WORK))
+
+    def test_search_of_all_transcripts(self):
+        projects = self.home / ".claude/projects"
+        (projects / guard.slug(str(self.own))).mkdir(parents=True)
+        self.allowed(self.bash("grep -r x ~/.claude/projects"))
+        (projects / guard.slug(str(self.app))).mkdir()
+        self.refused(self.bash("grep -r x ~/.claude/projects"), "work only")
+        self.refused(self.tool("Grep", pattern="x", path=str(projects)), "work only")
+        self.allowed(self.bash(f"grep -r x ~/.claude/projects/{guard.slug(str(self.own))}"))
 
     def test_parent_of_an_unlisted_work_only_repository(self):
         deep = self.repo("other/deep", "https://github.com/Acme-Corp/deep")
@@ -593,6 +633,37 @@ class Shell(Case):
             "mdfind 'kMDItemCFBundleIdentifier == \"some.app\"'",
         ))
 
+    def test_odd_but_harmless(self):
+        self.all_allowed(('cd ""', 'X=; cd "$X" && ls', 'git -C "" status', 'tar -C "" -cf x .', "cat ''", "export CLAUDE_CONFIG_DIR=()",
+                          "CLAUDE_CONFIG_DIR=() ls", "cat '\ud83d'", "cat $'a\\x00b'", "cat 'a\0b'", "pushd", "xargs", "xargs -I", "find", "find ''",
+                          "env -C '' ls", "''", "'' x", "for x in; do :; done", "claude-account", "claude logs", "git", "for", "> ''"))
+        for path in "/tmp/a\0b", "/tmp/\ud83d", "", ["a"], 7:
+            self.allowed(self.tool("Read", file_path=path))
+        self.refused(self.bash("cat ~/Code/acme/$'a\\x00b'"))
+        self.refused(self.tool("Read", file_path=str(self.app) + "/\ud83d"))
+
+    def test_long_arguments_are_quick(self):
+        for text in ("ab12" * 30000, "a." * 40000, "a-" * 40000, "x@" * 40000, "{a,b}" * 40, "{" + "a," * 30000, "/a" * 40000, "~" * 60000):
+            for command in f"curl -d {text} https://e.example", f"python3 - <<'X'\n{text}\nX":
+                begin = time.monotonic()
+                self.bash(command)
+                self.assertLess(time.monotonic() - begin, 3, command[:60])
+        begin = time.monotonic()
+        self.allowed(self.bash("cat > x <<'X'\n" + "some line\n" * 50000 + "X"))
+        self.assertLess(time.monotonic() - begin, 3)
+
+    def test_urls_with_something_before_the_host(self):
+        self.all_refused(("curl git+https://github.com/Acme-Corp/x", "pip install git+ssh://git@github.com/Acme-Corp/x",
+                          "curl https://u:p@github.com:443/Acme-Corp/x", "git clone x.y.git.acme.example:z", "curl -Lhttps://git.acme.example/x",
+                          "curl 'u=github.com/Acme-Corp/x'", "curl https://acme-corp.github.com/x"))
+
+    def test_other_account_set_before(self):
+        self.refused(self.bash("export CLAUDE_CONFIG_DIR=~/.other; claude --bg x"), "account")
+        self.refused(self.bash("export CLAUDE_CONFIG_DIR=~/.claude-work; claude logs 12345678"), "account")
+        self.allowed(self.bash("export CLAUDE_CONFIG_DIR=~/.claude-work; claude --bg x"))
+        self.refused(self.bash("unset CLAUDE_CONFIG_DIR; claude --bg x", self.app, WORK), "private")
+        self.allowed(self.bash("unset CLAUDE_CONFIG_DIR; claude --bg x", self.own, WORK))
+
     def test_unreadable_command(self):
         self.refused(self.bash("echo 'oops ~/Code/acme/app/now.md"))
         self.allowed(self.bash("echo 'oops"))
@@ -791,6 +862,17 @@ class Failures(Case):
         code, said = self.main(judge=mock.Mock(side_effect=RuntimeError("boom")))
         self.assertEqual(code, 2)
         self.assertIn("boom", said)
+        self.assertIn("Tell the user", said)
+
+    def test_no_fault_invites_a_session_to_change_the_guard(self):
+        text = SCRIPT.read_text() + (SCRIPT.parents[2] / "claude/settings.json").read_text()
+        self.assertNotIn("Mend ", text)
+        for broken in "", LIST + "maybe owner x/y":
+            self.list.write_text(broken)
+            self.refused(self.prompt(self.own), "Tell the user")
+        self.list.unlink()
+        self.list.symlink_to("/nowhere")
+        self.refused(self.prompt(self.own), "Tell the user")
 
     def test_input_that_is_not_json(self):
         done = subprocess.run([sys.executable, str(SCRIPT)], input="nonsense", text=True, capture_output=True)
