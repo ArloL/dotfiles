@@ -45,9 +45,9 @@ class Case(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(e) + "\n" for e in entries))
 
-    def program(self, name, body):
-        path = self.home / "bin" / name
-        path.parent.mkdir(exist_ok=True)
+    def program(self, name, body, folder="bin"):
+        path = self.home / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"#!{sys.executable}\n{body}\n")
         path.chmod(0o755)
 
@@ -314,12 +314,14 @@ class Leases(Case):
         self.fake(f"import time; time.sleep(6); print({json.dumps({'leases': [lease()], 'requests': [], 'queue': []})!r})")
         self.assertIn("screen, 20 min left", self.run_script("--session", "s"))
 
-    def test_lease_without_an_answer(self):
+    def test_without_an_answer(self):
         spec = importlib.util.spec_from_file_location("workers", SCRIPT)
         workers = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(workers)
-        with mock.patch.object(workers.subprocess, "run", side_effect=subprocess.TimeoutExpired("lease", 30)):
+        with mock.patch.object(workers, "program", lambda _: __file__), \
+                mock.patch.object(workers.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 30)):
             [(line, key)] = workers.leases("s")
+            self.assertIn("! claude-account pick failed", workers.next_account())
         self.assertIn("! lease status failed", line)
         self.assertIsNone(key)
 
@@ -358,6 +360,11 @@ class Accounts(Case):
         self.limits(96)
         self.assertIn(f"account   private, room: in {os.getcwd()}\n", self.look("--usage", "95"))
         self.assertNotIn("account ", self.look("--usage", "97"))
+
+    def test_account_off_the_path(self):
+        self.program("claude-account", "print('private')", ".dotfiles/bin")
+        self.limits(96)
+        self.assertIn("account   private\n", self.look("--usage", "95"))
 
     def test_account_that_can_not_be_told(self):
         self.limits(96)

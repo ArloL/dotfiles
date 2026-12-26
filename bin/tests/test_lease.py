@@ -592,7 +592,8 @@ class WorkOnly(Case):
         super().setUp()
         (self.home / "guard.py").write_text(GUARD)
         lease.LIST.write_text(str(self.home / "secret-repo"))
-        for name, value in {"GUARD": self.home / "guard.py", "WORK_ACCOUNT": self.home / "account-a"}.items():
+        (self.home / "link").symlink_to(self.home / "account-a")
+        for name, value in {"GUARD": self.home / "guard.py", "WORK_ACCOUNT": self.home / "link"}.items():
             patch = mock.patch.object(lease, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -683,6 +684,7 @@ class WorkOnly(Case):
         self.assertEqual(self.run_as("a", "release", "--worker", "two")[0], 0)
         self.assertEqual(len(self.state()["leases"]), 1)
         self.assertEqual(self.run_as("a", "extend", "--worker", "secret-task", "--for", "5m")[0], 0)
+        self.assertNotIn("this session has", self.run_as("a", "extend", "simulator", "--worker", "secret-task", "--for", "5m")[1])
         shown = self.state()["leases"][0]["worker"]
         self.assertEqual(self.run_as("a", "extend", "--worker", shown, "--for", "5m")[0], 0)
         self.run_as("a", "release", "--worker", "secret-task")
@@ -743,6 +745,13 @@ class WorkOnly(Case):
                 self.assert_hidden(out)
                 self.run_as("a", "release")
                 self.run_as("b", "release")
+
+    def test_changed_home_is_no_way_out(self):
+        show = "import runpy, sys; print(runpy.run_path(sys.argv[1])['LIST'])"
+        out = [subprocess.run([sys.executable, "-B", "-c", show, SCRIPT], env=env, capture_output=True, text=True).stdout
+               for env in (os.environ, {**os.environ, "HOME": str(self.home)})]
+        self.assertTrue(out[0].strip())
+        self.assertEqual(*out)
 
     def test_as_before_without_guard_or_list(self):
         for missing in (lease.GUARD, lease.LIST):
