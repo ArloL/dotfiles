@@ -566,39 +566,21 @@ class Order(Case):
         self.assertIn("waiting up to 15m\n", out)
 
 
-GUARD = """
-import os
-from pathlib import Path
-class Refused(Exception):
-    pass
-class List:
-    def __init__(self, path, home):
-        self.folder = Path(path).read_text().strip()
-        if not self.folder:
-            raise Refused("broken")
-class Folders:
-    def __init__(self, names, home, temps):
-        self.names = names
-    def of(self, path):
-        return ("work" if path.startswith(self.names.folder) else "unnamed" if "unnamed" in path else "either"), path, None
-"""
-
-
 class WorkOnly(Case):
     """a's session is for a work-only repository, b's and c's are not; a and c are on the work account."""
     SECRETS = ("name-a", "why-a", "secret-task", "secret-repo", "waits")
 
     def setUp(self):
         super().setUp()
-        (self.home / "guard.py").write_text(GUARD)
-        lease.LIST.write_text(str(self.home / "secret-repo"))
+        (self.home / "guard.py").write_text((SCRIPT.parent.parent / "config/claude/account_guard.py").read_text())
+        lease.LIST.write_text(f"work-only folder {self.home}/secret-repo\neither unnamed\n")
         (self.home / "link").symlink_to(self.home / "account-a")
         for name, value in {"GUARD": self.home / "guard.py", "WORK_ACCOUNT": self.home / "link"}.items():
             patch = mock.patch.object(lease, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        lease.guard_folders.cache_clear()
-        self.addCleanup(lease.guard_folders.cache_clear)
+        lease.work_only_folder.cache_clear()
+        self.addCleanup(lease.work_only_folder.cache_clear)
         self.started_in("a", self.home / "secret-repo/x")
         self.started_in("b", self.home / "other")
 
@@ -611,11 +593,11 @@ class WorkOnly(Case):
     def raw(self):
         """The state as a `lease` from before this rule writes it."""
         with mock.patch.object(lease, "GUARD", self.home / "none.py"):
-            lease.guard_folders.cache_clear()
+            lease.work_only_folder.cache_clear()
             self.take("a", "xcode", "--worker", "secret-task")
             self.run_as("a", "ask", "xcode", "--why", "why-a")
             self.queue("a", {"simulator": 1})
-        lease.guard_folders.cache_clear()
+        lease.work_only_folder.cache_clear()
         self.assertIn("why-a", lease.STATE.read_text())
 
     def assert_hidden(self, *texts):
@@ -719,9 +701,6 @@ class WorkOnly(Case):
                 self.run_as("a", "release")
 
     def test_not_known_on_the_work_account(self):
-        def unnamed():
-            self.started_in("a", self.home / "unnamed")
-
         def nothing_noted():
             next(Path(self.env["a"]["CLAUDE_CONFIG_DIR"]).glob("projects/p/*.jsonl")).unlink()
             entry = next(Path(self.env["a"]["CLAUDE_CONFIG_DIR"], "sessions").glob("*.json"))
@@ -729,15 +708,15 @@ class WorkOnly(Case):
 
         def broken_list():
             self.started_in("a", self.home / "other")
-            lease.LIST.write_text("")
+            lease.LIST.write_bytes(b"\xff")
 
         def broken_guard():
             lease.GUARD.write_text("nonsense nonsense")
 
-        for change in (unnamed, nothing_noted, broken_list, broken_guard):
+        for change in (nothing_noted, broken_list, broken_guard):
             with self.subTest(change=change.__name__):
                 change()
-                lease.guard_folders.cache_clear()
+                lease.work_only_folder.cache_clear()
                 self.assertEqual(self.take("a", "xcode")[0], 0)
                 self.assertEqual(self.take("b", "simulator")[0], 0)
                 out = self.run_as("b", "status")[1]
@@ -758,7 +737,7 @@ class WorkOnly(Case):
             with self.subTest(missing=missing.name):
                 text = missing.read_text()
                 missing.unlink()
-                lease.guard_folders.cache_clear()
+                lease.work_only_folder.cache_clear()
                 self.take("a", "xcode", "--worker", "one")
                 self.assertIn("name-a (id-a) worker one: why-a", self.run_as("b", "status")[1])
                 self.run_as("a", "release", "--worker", "one")
