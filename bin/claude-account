@@ -207,6 +207,8 @@ def refused_to_caller(account, folder, prompt):
     """What the guard says to the calling session if it starts `claude` itself: this command must not be a way round it."""
     session = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     log = glob.glob(f"{glob.escape(config_dir(caller()))}/projects/*/{glob.escape(session)}.jsonl")
+    if not log and caller() == "work":
+        return "this session's log isn't there, so it can't be told whether it began in a work-only folder."
     command = f"cd {shlex.quote(folder)} && CLAUDE_CONFIG_DIR={shlex.quote(config_dir(account))} claude --bg {shlex.quote(prompt)}"
     return judge({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": os.getcwd(),
                   "transcript_path": log[0] if log else ""}, os.environ)
