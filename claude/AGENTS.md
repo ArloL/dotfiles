@@ -3,6 +3,7 @@
 * Say required, crucial or essential, not load-bearing
 * Split commands I'm meant to paste across short lines ending in `\`: the terminal's hard wraps break long ones
 * After creating a GitHub repo, subscribe to it (GitHub no longer auto-watches): `gh api --method PUT repos/OWNER/REPO/subscription --field subscribed=true --field ignored=false`
+* My GitHub repos' `main` usually needs passing checks: don't push to it, open a PR and run `gh pr merge --auto --rebase`. Fetch first, local checkouts are often behind
 * A tool I name in passing ("xz or something") is an example: measure the candidates, pick the best, say why in a line
 * Anything left running in the background (CI run, detached process) gets a watcher in the same message. It watches the thing itself, not a proxy, and wakes you on the first failed or cancelled job, the end, an overrun, or its own polls failing; report at once. A deadline alone missed a CI job that never got a runner
 * Before sizing work or starting subagents, run `~/.local/bin/cclogged` and decide by what it shows. If too little is left, push-notify me, schedule a wake-up for the reset and carry on then. No limit data: proceed as you see fit. Subagents don't run it
