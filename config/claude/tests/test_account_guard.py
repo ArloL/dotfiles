@@ -231,6 +231,21 @@ class Tools(Case):
         slug = guard.slug(str(self.app))
         self.refused(self.tool("Read", file_path=str(self.home / ".claude/projects" / slug / "a.jsonl")))
 
+    def test_task_output_of_a_work_only_session(self):
+        root, app = "/private/tmp/claude-501/", guard.slug(str(self.app))
+        log = self.home / ".claude-work/projects/of-far/33333333-cccc.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({"cwd": str(self.far)}) + "\n")
+        for path in f"{root}{app}/s/tasks/a.output", f"{root[8:]}{app}/s/scratchpad/x", f"{root}of-far/33333333-cccc/tasks/a.output":
+            for account in None, WORK:
+                self.refused(self.tool("Read", account=account, file_path=path), "work only")
+                self.refused(self.bash(f"tail -5 {path}", account=account), "work only")
+            self.allowed(self.tool("Read", self.app, WORK, file_path=path))
+            self.allowed(self.tool("Write", self.app, WORK, file_path=path))
+        self.all_allowed((f"cat {root}*/*/tasks/a.output", "grep -r x /tmp"))
+        for path in f"{root}{guard.slug(str(self.own))}/s/tasks/a.output", f"{root}of-own/44/tasks/a", f"{root}x":
+            self.allowed(self.tool("Read", file_path=path))
+
     def test_search(self):
         code = str(self.home / "Code")
         self.refused(self.tool("Grep", pattern="x", path=code))
@@ -333,6 +348,60 @@ class LeftByWork(Case):
             self.allowed(self.read(name, WORK))
         for name in "history.jsonl", "projects/of-work/22222222-bbbb.jsonl", "plans/calm-2222.md":
             self.allowed(self.read(name, WORK, self.app))
+
+    def test_own_plan_may_be_revised(self):
+        for sid, name, start in ("22222222-bbbb", "of-work", self.app), ("11111111-aaaa", "of-own", self.own):
+            log, plan = self.config / f"projects/{name}/{sid}.jsonl", self.config / f"plans/calm-{sid[:4]}.md"
+            for filler in "", "x" * (3 << 20) + "\n":  # a plan's name may appear late in a long log
+                log.write_text(json.dumps({"cwd": str(start)}) + "\n" + filler + json.dumps({"slug": "calm-" + sid[:4]}) + "\n")
+                for tool in "Edit", "Write":
+                    event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"file_path": str(plan)}}
+                    self.allowed(self.judge(event, start, WORK, transcript=log))
+        self.refused(self.tool("Edit", self.app, WORK, file_path=str(self.config / "plans/calm-4444.md")))
+        self.refused(self.tool("Edit", self.app, WORK, file_path=str(self.config / "settings.json")))
+
+    def test_sessions_by_claude_itself(self):
+        for sid, name in ("22222222-bbbb", "secret-01"), ("33333333-cccc", "far-01"), ("44444444-dddd", "own-01"):
+            cwd = json.loads((self.config / f"jobs/{sid[:8]}/state.json").read_text())["cwd"]
+            self.write(f"jobs/{sid[:8]}/state.json", json.dumps({"cwd": cwd, "name": name}))
+        for sid in "22222222", "33333333", "99999999", "secret-01", "secret", "far", "nobody":
+            self.all_refused((f"claude logs {sid}", f"claude attach {sid}", f"claude respawn {sid}"), account=WORK)
+        for sid in "22222222-bbbb", "33333333-cccc", "secret-01", "99999999-cccc":
+            for go in ("claude --resume ID --fork-session -p x", "claude --bg -r ID go", "claude -p x --resume=ID",
+                       "cd ~/Code/diary && claude --resume ID x"):
+                self.refused(self.bash(go.replace("ID", sid), account=WORK), "session")
+                self.refused(self.bash("CLAUDE_CONFIG_DIR=~/.claude-work " + go.replace("ID", sid).replace("cd ~/Code/diary && ", "")))
+        self.all_allowed(("claude logs 44444444", "claude logs own-01", "claude attach own", "claude --resume 44444444-dddd -p x",
+                          "claude --resume own-01", "claude logs 11111111", "claude --continue -p x", "claude --resume",
+                          "claude -r --fork-session"), account=WORK)
+        self.all_allowed(("claude logs 22222222", "claude --resume 44444444-dddd -p x"), start=self.app, account=WORK)
+        self.all_allowed(("claude logs abc", "claude --resume 12345678 -p x"))
+
+    def test_messages_of_a_work_only_session(self):
+        for i, (name, cwd) in enumerate((("app-02", self.app), ("far-02", self.far), ("own-02", self.own), ("home-02", self.home))):
+            self.write(f"sessions/{i}.json", json.dumps({"sessionId": f"5555555{i}-x", "name": name, "cwd": str(cwd),
+                                                         "messagingSocketPath": f"/tmp/cc/{i}.sock"}))
+        private = self.home / ".claude/sessions/7.json"
+        private.parent.mkdir(parents=True)
+        private.write_text(json.dumps({"name": "private-02", "cwd": str(self.own), "messagingSocketPath": "/tmp/cc/7.sock"}))
+        self.write("projects/of-work/22222222-bbbb/subagents/agent-a1b2.jsonl")
+        self.write("projects/of-own/44444444-dddd/subagents/agent-a9.jsonl")
+        log = self.config / "projects/of-work/22222222-bbbb.jsonl"
+
+        def send(to, start=self.app, account=WORK, transcript=log):
+            return self.judge({"hook_event_name": "PreToolUse", "tool_name": "SendMessage", "tool_input": {"to": to, "message": "x"}},
+                              start, account, transcript=transcript)
+
+        for to in "main", "a1b2", "app-02", "app-02 [3fa9c1]", "far-02", "uds:/tmp/cc/0.sock", "55555550-x":
+            self.allowed(send(to))
+            self.allowed(send(to, transcript=log.with_suffix("") / "subagents/agent-a1b2.jsonl"))
+        for to in ("own-02", "own-02 [3fa9c1]", "home-02", "private-02", "uds:/tmp/cc/2.sock", "uds:/tmp/cc/7.sock", "a9", "nobody", "*",
+                   "", "../../../of-own/44444444-dddd/subagents/agent-a9", "bridge:session_1", None):
+            self.refused(send(to), "message")
+        self.refused(send("a1b2", transcript=None), "message")
+        for to in "own-02", "app-02", "nobody":
+            self.allowed(send(to, self.own, WORK, self.mine))
+            self.allowed(send(to, self.own, None, None))
 
     def test_a_new_plan_may_be_written(self):
         self.allowed(self.tool("Write", account=WORK, file_path=str(self.config / "plans/new.md")))
@@ -595,6 +664,17 @@ class Starts(Case):
         ))
         self.refused(self.bash("CLAUDE_CONFIG_DIR=~/.other claude --bg x"))
         self.refused(self.bash("CLAUDE_CONFIG_DIR=$(pick) claude --bg x"))
+
+    def test_paths_in_arguments(self):
+        self.all_refused((
+            "claude -p --append-system-prompt-file ~/Code/acme/app/now.md hi", "claude -p --system-prompt-file=../acme/app/now.md hi",
+            f"claude --resume ~/.claude-work/projects/{guard.slug(str(self.app))}/x.jsonl --fork-session", "claude --bg --add-dir ~/Code/acme go",
+            "claude -p hi --add-dir=~/Code/acme", "claude --mcp-config ~/Code/diary/a.json ~/Code/acme/b.json -p x",
+            "claude --plugin-dir ~/Code/acme/plugin -p x", "claude --add-dir . ~/Code/closed -p x",
+        ))
+        self.all_allowed(("claude -p --append-system-prompt-file ~/Code/diary/a.md hi", "claude --bg --add-dir ../diary go",
+                          "claude -p 'never read ~/Code/acme/x'", "claude -p x --allowedTools 'Bash(git *)' Read",
+                          "claude -p x --plugin-url https://example.org/a.zip"))
 
     def test_without_the_guard(self):
         self.all_refused((

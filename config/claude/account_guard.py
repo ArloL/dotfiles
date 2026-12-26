@@ -66,6 +66,26 @@ def read(path, size=1 << 18):
         return ""
 
 
+def read_ends(path, size=1 << 20):
+    """The beginning and the end of a file."""
+    try:
+        with open(path, "rb") as file:
+            start = file.read(size)
+            file.seek(max(size, os.path.getsize(path) - size))
+            return (start + file.read()).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def read_record(path):
+    """A JSON object from a file, empty if there is none."""
+    try:
+        record = json.loads(read(path))
+    except ValueError:
+        record = None
+    return record if isinstance(record, dict) else {}
+
+
 def first_cwd(transcript):
     """The folder a session began in, from its log."""
     match = re.search(r'"cwd":\s*("(?:[^"\\]|\\.)*")', read(transcript, 1 << 16))
@@ -163,7 +183,7 @@ class Folders:
     def __init__(self, names, home, temps=TEMPS, session="", transcript=""):
         self.session, self.transcript, self.left = session, transcript, {}
         self.names, self.home, self.temps = names, home, [norm(os.path.realpath(t)) for t in temps]
-        self.repositories, self.classes, self.inner = {}, {}, {}
+        self.repositories, self.classes, self.inner, self.tasks = {}, {}, {}, {}
 
     def temporary(self, path):
         path = norm(path)
@@ -194,7 +214,17 @@ class Folders:
         if any(under(path, folder) for folder in self.names.folders["work-only"]):
             return True
         match = re.match(re.escape(norm(self.home)) + r"/\.claude[^/]*/projects/([^/]+)", path)
-        return bool(match) and self.work_slug(match[1])
+        if match:
+            return self.work_slug(match[1])
+        match = re.match(r"(?:/private)?/tmp/claude-\d+/([^/]+)(?:/([^/]+))?", path)
+        # Output of background tasks. Only a path that names it is refused: sessions read their own as claude-501/*/*/tasks/ID.output.
+        return bool(match) and (self.work_slug(match[1]) or self.task_of_work(match[1], match[2]))
+
+    def task_of_work(self, name, session):
+        if (name, session) not in self.tasks:
+            cwd = first_cwd(f"{self.home}/.claude-work/projects/{name}/{session}.jsonl")
+            self.tasks[name, session] = bool(cwd) and self.of(cwd)[0] == "work"
+        return self.tasks[name, session]
 
     def work_slug(self, name):
         return any((name.casefold() + "-").startswith(slug(folder) + "-") for folder in self.names.folders["work-only"])
@@ -214,6 +244,23 @@ class Folders:
             self.left[key] = self.left_under(config, *key)
         return self.left[key]
 
+    @staticmethod
+    def job_folders(config, name):
+        state = read_record(f"{config}/jobs/{name}/state.json")
+        return [state[k] for k in ("cwd", "originCwd") if isinstance(state.get(k), str) and state[k]]
+
+    def folders_of_session(self, config, wanted):
+        """Where the sessions of an account began that `claude logs` or --resume could mean by an id or a part of a name."""
+        found = []
+        for job in self.children(config + "/jobs"):
+            name = read_record(f"{config}/jobs/{job}/state.json").get("name")
+            if job.startswith(wanted[:8]) or wanted.casefold() in str(name or "").casefold():
+                found += self.job_folders(config, job)
+        if re.fullmatch(r"[\w-]+", wanted):
+            logs = [first_cwd(f"{config}/projects/{project}/{wanted}.jsonl") for project in self.children(config + "/projects")]
+            found += [cwd for cwd in logs if cwd]
+        return found
+
     def left_under(self, config, kind, name, entry=""):
         def closed(places):
             return not places or any(self.of(place)[0] not in ("either", "ordinary") for place in places)
@@ -228,16 +275,12 @@ class Folders:
             logs = [first_cwd(f"{projects}/{name}/{log}") for log in self.children(f"{projects}/{name}") if log.endswith(".jsonl")]
             return closed([cwd for cwd in logs if cwd])
         if kind == "plans":
-            own = read(self.transcript, 1 << 20) if self.transcript else ""
+            own = read_ends(self.transcript) if self.transcript else ""
             return not any(name.startswith(plan) for plan in re.findall(r'"slug":\s*"([^"]+)"', own))
         if self.session and (name == self.session[:8] if kind == "jobs" else name.startswith(self.session)):
             return False
         if kind == "jobs":
-            try:
-                state = json.loads(read(f"{config}/jobs/{name}/state.json"))
-                return closed([state[k] for k in ("cwd", "originCwd") if state.get(k)])
-            except (ValueError, TypeError, AttributeError):
-                return True
+            return closed(self.job_folders(config, name))
         match = re.match(r"[0-9a-f-]{12,36}", name)
         logs = [first_cwd(f"{projects}/{project}/{match[0]}.jsonl") for project in self.children(projects)] if match else []
         return closed([cwd for cwd in logs if cwd])
@@ -436,13 +479,14 @@ class Session:
                 place = self.folders.below(path, depth, self.work, self.left_out) or place
         if place[0] == "neither":
             self.refuse_neither(place[1])
-        if mode == "write" and under(path, self.home + "/.claude-work/plans") and not os.path.lexists(path):
+        plan = mode == "write" and under(path, self.home + "/.claude-work/plans")
+        if plan and (not os.path.lexists(path) or not self.folders.left_by_work(path)):
             return
         if place[0] == "unnamed" and self.folders.closed(place[0], place[1]):
             self.refuse_unnamed(place[1], place[2])
         if place[0] == "work" and not self.work:
             self.refuse_work(self.folders.tilde(place[1]))
-        if self.work and mode == "write" and place[0] != "work" and not self.folders.temporary(os.path.realpath(path)) \
+        if self.work and mode == "write" and (place[0] != "work" or plan) and not self.folders.temporary(os.path.realpath(path)) \
                 and not path.startswith("/dev/"):
             raise Refused(f"{self.folders.tilde(path)} lies outside the work-only folders, and a work-only session writes "
                           "nowhere else. Write it below its own folder or to a temporary file.")
@@ -504,12 +548,33 @@ class Session:
                 self.path(path)
                 self.path(os.path.join(path, os.path.expanduser(given.get("pattern") or "*")), "glob")
             return
+        if name == "SendMessage" and self.work:
+            self.addressee(str(given.get("to")))
         everything = json.dumps(given, ensure_ascii=False)
         if name == "RemoteTrigger" or given.get("isolation") == "remote":
             self.owner(everything, True)
             for path in embedded(everything):
                 self.path(path)
         self.walk(given)
+
+    def addressee(self, to):
+        """What a work-only session knows goes only to its own agents and to sessions of work-only repositories."""
+        name = re.sub(r"\s*\[\w+\]$", "", to)
+        if name == "main":
+            return
+        folders = []
+        for config in "/.claude", "/.claude-work":
+            sessions = self.home + config + "/sessions"
+            for file in self.folders.children(sessions):
+                record = read_record(f"{sessions}/{file}")
+                if name and name in (record.get("name"), record.get("sessionId"), f"uds:{record.get('messagingSocketPath')}"):
+                    folders.append(record.get("cwd") or "/")
+        own = re.sub(r"(\.jsonl|/subagents/.*)$", "", self.folders.transcript)
+        if all(self.folders.of(folder)[0] == "work" for folder in folders) if folders else (
+                own and re.fullmatch(r"[\w-]+", name) and os.path.exists(f"{own}/subagents/agent-{name}.jsonl")):
+            return
+        raise Refused("a work-only session sends a message only to its own agents (by the id from their start), to main and to "
+                      "sessions of work-only repositories. This addressee is none of them, or not known.")
 
     def walk(self, value, key=""):
         if isinstance(value, dict):
@@ -541,6 +606,16 @@ class Session:
 
     # starting sessions
 
+    def other_session(self, wanted, account):
+        """claude logs, attach and --resume show what a session knows, so it counts like its files."""
+        if self.work or not wanted or self.folders.session[:8] and wanted.startswith(self.folders.session[:8]):
+            return
+        found = self.folders.folders_of_session(self.home + (self.CONFIG[account]), wanted)
+        if any(self.folders.of(folder)[0] not in ("either", "ordinary") for folder in found) or account == "work" and not found:
+            raise Refused("this session is work only or not known, and this one wasn't started for work-only repositories. "
+                          "Leave it out, or give the whole id of another.")
+
+    CONFIG = {"private": "/.claude", "work": "/.claude-work"}
     MODEL = r"(?:opus|sonnet|haiku|fable|claude-(?:opus|sonnet|haiku|fable)-[\d-]{1,15})(?:\[1m\])?"
     OPTIONS = (r"(?:\s+(?:--model[ =]['\"]?" + MODEL + r"['\"]?|--effort[ =](?:low|medium|high|xhigh|max)"
                r"|--permission-mode[ =](?:auto|plan|manual|acceptEdits|dontAsk)))*")
@@ -617,6 +692,7 @@ class Session:
         if args[:1] and args[0] in ("logs", "attach", "respawn"):
             if account != self.account:
                 raise Refused("a session of the other account stays there. Open it in a terminal.")
+            self.other_session(next((a for a in args[1:] if not a.startswith("-")), ""), account)
             return
         options = {}
         for i, arg in enumerate(args):
@@ -635,8 +711,12 @@ class Session:
         if options.keys() & {"--cloud", "--environment", "--teleport"} or args[:1] == ["ultrareview"]:
             for arg in args:
                 self.owner(arg, True)
-        for folder in options.get("--add-dir", []):
-            self.path(folder, cwd=cwd)
+        for value in options.get("--resume", []) + [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-r"]:
+            if not value.startswith("-") and "/" not in value:
+                self.other_session(value, account)
+        for value in [a.partition("=")[2] if a.startswith("-") else a for a in args]:
+            if "/" in value and "://" not in value and not re.search(r"\s", value):
+                self.path(value, cwd=cwd)
         work = self.folders.of(cwd)[0] == "work"
         if work and account != "work":
             raise Refused(f"{self.folders.tilde(cwd)} is work only and this would start it on the private account.")
