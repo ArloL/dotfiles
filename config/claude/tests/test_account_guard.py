@@ -32,7 +32,7 @@ WORK = "~/.claude-work"
 
 class Case(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir="/var/tmp")  # not in /tmp, the default on Linux, as a test searches that
         self.addCleanup(tmp.cleanup)
         root = pathlib.Path(tmp.name).resolve()
         self.home = root / "home"
