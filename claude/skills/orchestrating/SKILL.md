@@ -52,6 +52,8 @@ Where the machine is strong, fill it first: a worker here can be asked again and
 ## Watch, and step in
 Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
 
+For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr N` (or `--commit SHA`, `--run ID`; `--rerun 3` where only a runner was missing) in the background instead of writing a watcher. Only GREEN is green. `--known NAME` goes on past a red job you have dealt with; if a scheduled run on the same commit is red, name its workflow, not its jobs. After KNOWN RED, see whether jobs that need the red one were skipped.
+
 | You see | Do |
 |---|---|
 | Two failed tries at one idea, yours included | Stop it. A fresh worker gets the goal, what failed and why, and finds the cause before it changes anything |
