@@ -19,6 +19,8 @@
     "libkrun/krun/krunkit",
     "libkrun/krun/libkrun",
     "meta/fb/idb-companion",
+    "openai/tools/softnet",
+    "openai/tools/tart",
     "xcodesorg/made/xcodes"
   ],
   "trustedcasks": [
