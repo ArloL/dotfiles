@@ -1,0 +1,432 @@
+import importlib.util
+import io
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "account_guard.py"
+spec = importlib.util.spec_from_file_location("account_guard", SCRIPT)
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+LIST = """
+# invented names
+work-only folder ~/Code/acme
+work-only owner github.com/Acme-Corp
+work-only owner git.acme.example
+either owner github.com/someone
+either folder ~/Code/diary
+either folder ~/Code/fork
+either folder ~/plans
+"""
+WORK = "~/.claude-work"
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name).resolve()
+        self.home = root / "home"
+        self.scratch = root / "scratch"
+        self.scratch.mkdir()
+        self.app = self.repo("Code/acme/app")
+        self.own = self.repo("Code/own", "https://github.com/someone/own.git")
+        self.diary = self.repo("Code/diary")
+        self.far = self.repo("Code/far", "git@github.com:acme-corp/far.git")
+        self.stray = self.repo("Code/stray", "https://github.com/stranger/stray.git")
+        self.loose = self.repo("Code/loose")
+        (self.home / "Code/folder").mkdir()
+        (self.home / "notes").mkdir()
+        (self.app / "now.md").write_text("x")
+        self.list = root / "list"
+        self.list.write_text(LIST)
+
+    def repo(self, path, *remotes):
+        folder = self.home / path
+        (folder / ".git").mkdir(parents=True)
+        (folder / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        (folder / ".git/config").write_text("[core]\n\tbare = false\n" + "".join(
+            f'[remote "r{i}"]\n\turl = {url}\n' for i, url in enumerate(remotes)))
+        return folder
+
+    def worktree(self, repo, path):
+        folder = self.home / path
+        folder.mkdir(parents=True)
+        gitdir = repo / ".git/worktrees/w"
+        gitdir.mkdir(parents=True)
+        (gitdir / "commondir").write_text("../..\n")
+        (folder / ".git").write_text(f"gitdir: {gitdir}\n")
+        return folder
+
+    def judge(self, event, start, account=None, cwd=None, transcript=None):
+        env = {"CLAUDE_PROJECT_DIR": str(start)}
+        if account:
+            env["CLAUDE_CONFIG_DIR"] = account.replace("~", str(self.home))
+        event = {"cwd": str(cwd or start), **event}
+        if transcript:
+            event["transcript_path"] = str(transcript)
+        return guard.judge(event, env, str(self.list), home=str(self.home), temps=[str(self.scratch)])
+
+    def prompt(self, start, account=None, text="go on", **more):
+        return self.judge({"hook_event_name": "UserPromptSubmit", "prompt": text}, start, account, **more)
+
+    def tool(self, name, start=None, account=None, cwd=None, **given):
+        return self.judge({"hook_event_name": "PreToolUse", "tool_name": name, "tool_input": given},
+                          start or self.own, account, cwd)
+
+    def bash(self, command, start=None, account=None, cwd=None):
+        return self.tool("Bash", start, account, cwd, command=command)
+
+    def refused(self, answer, *parts):
+        self.assertIsNotNone(answer, "was let through")
+        self.assertLess(len(answer), 600)
+        for part in parts:
+            self.assertIn(part, answer)
+
+    def allowed(self, answer):
+        self.assertIsNone(answer)
+
+    def all_refused(self, commands, **more):
+        for command in commands:
+            with self.subTest(command):
+                self.refused(self.bash(command, **more))
+
+    def all_allowed(self, commands, **more):
+        for command in commands:
+            with self.subTest(command):
+                self.allowed(self.bash(command, **more))
+
+
+class Accounts(Case):
+    def test_known(self):
+        self.allowed(self.prompt(self.own))
+        self.allowed(self.prompt(self.own, "~/.claude"))
+        self.allowed(self.prompt(self.own, WORK))
+
+    def test_unknown(self):
+        self.refused(self.prompt(self.own, "~/.claude-third"), "account")
+        self.refused(self.bash("ls", account="~/.claude-third"))
+
+
+class Folders(Case):
+    def test_work_only_folder(self):
+        self.refused(self.prompt(self.app), "work only", ".claude-work")
+        self.allowed(self.prompt(self.app, WORK))
+        self.refused(self.prompt(self.home / "Code/acme"))
+
+    def test_work_only_owner(self):
+        self.refused(self.prompt(self.far))
+        self.allowed(self.prompt(self.far, WORK))
+
+    def test_either(self):
+        for repo in self.own, self.diary:
+            self.allowed(self.prompt(repo))
+            self.allowed(self.prompt(repo, WORK))
+
+    def test_not_named(self):
+        for account in None, WORK:
+            self.refused(self.prompt(self.stray, account), "either owner github.com/stranger", str(self.list))
+            self.refused(self.prompt(self.loose, account), "either folder ~/Code/loose")
+
+    def test_no_repository(self):
+        self.allowed(self.prompt(self.home / "Code/folder"))
+        self.allowed(self.prompt(self.home))
+
+    def test_stricter_remote_wins(self):
+        both = self.repo("Code/both", "https://github.com/someone/x", "https://github.com/Acme-Corp/x")
+        self.refused(self.prompt(both), "work only")
+        mixed = self.repo("Code/mixed", "https://github.com/someone/x", "https://github.com/stranger/x")
+        self.refused(self.prompt(mixed), "stranger")
+
+    def test_folder_line_settles_a_foreign_remote_but_not_a_work_one(self):
+        self.allowed(self.prompt(self.repo("Code/fork", "https://github.com/stranger/x")))
+        self.refused(self.prompt(self.repo("plans/x", "https://github.com/Acme-Corp/x")))
+        self.allowed(self.prompt(self.repo("plans/y")))
+        self.refused(self.prompt(self.repo("plans/z", "https://github.com/stranger/x")))
+
+    def test_remote_spellings(self):
+        for i, url in enumerate(("ssh://git@github.com:22/Acme-Corp/x.git", "HTTPS://user:pw@GitHub.com/acme-corp/x",
+                                 "git.acme.example:x.git", str(self.app))):
+            self.refused(self.prompt(self.repo(f"Code/s{i}", url)), "work only")
+
+    def test_worktree(self):
+        self.refused(self.prompt(self.worktree(self.app, "trees/app")), "work only")
+        self.allowed(self.prompt(self.worktree(self.own, "trees/own")))
+
+    def test_symlink_and_case(self):
+        link = self.home / "Code/link"
+        link.symlink_to(self.app)
+        self.refused(self.prompt(link))
+        self.refused(self.tool("Read", file_path=str(link / "now.md")))
+        self.refused(self.tool("Read", file_path=str(self.home / "code/ACME/app/now.md")))
+
+    def test_neighbour_with_the_same_beginning(self):
+        self.allowed(self.tool("Read", file_path=str(self.home / "Code/acme-notes.md")))
+
+    def test_resumed_elsewhere(self):
+        old = self.scratch / "t.jsonl"
+        old.write_text(json.dumps({"type": "user", "cwd": str(self.app)}) + "\n")
+        self.refused(self.prompt(self.own, transcript=old))
+        old.write_text(json.dumps({"type": "user", "cwd": str(self.own)}) + "\n")
+        self.allowed(self.prompt(self.own, transcript=old))
+
+    def test_mention_in_a_prompt_reads_the_file(self):
+        self.refused(self.prompt(self.own, text="see @~/Code/acme/app/now.md"))
+        self.refused(self.prompt(self.own, text='see @"../acme/app/now.md"'))
+        self.allowed(self.prompt(self.own, text="see ~/Code/acme/app/now.md, mail a@acme.example"))
+        self.allowed(self.prompt(self.own, text="see @README.md"))
+
+
+class Tools(Case):
+    def test_files(self):
+        now = str(self.app / "now.md")
+        for account in None, WORK:
+            for name in "Read", "Write", "Edit", "NotebookEdit":
+                self.refused(self.tool(name, account=account, file_path=now, notebook_path=now), "work only")
+        self.allowed(self.tool("Read", file_path=str(self.diary / "a")))
+        self.refused(self.tool("Read", file_path=str(self.stray / "a")), "stranger")
+        self.allowed(self.tool("Write", file_path=str(self.own / "a"), content=now))
+        self.allowed(self.tool("Read", self.app, WORK, file_path=now))
+
+    def test_transcripts_of_a_work_only_folder(self):
+        slug = guard.slug(str(self.app))
+        self.refused(self.tool("Read", file_path=str(self.home / ".claude/projects" / slug / "a.jsonl")))
+
+    def test_search(self):
+        code = str(self.home / "Code")
+        self.refused(self.tool("Grep", pattern="x", path=code))
+        self.refused(self.tool("Grep", pattern="x", cwd=self.home / "Code"))
+        self.refused(self.tool("Glob", pattern="**/*.md", path=code))
+        self.refused(self.tool("Glob", pattern=code + "/*/app/*"))
+        self.allowed(self.tool("Glob", pattern="*.md", path=code))
+        self.allowed(self.tool("Glob", pattern="**/*.md"))
+        self.allowed(self.tool("Grep", pattern="Code/acme", path=str(self.diary)))
+
+    def test_parent_of_an_unlisted_work_only_repository(self):
+        deep = self.repo("other/deep", "https://github.com/Acme-Corp/deep")
+        self.refused(self.bash(f"grep -r x {deep.parent}"))
+
+    def test_enter_and_send(self):
+        self.refused(self.tool("EnterWorktree", path=str(self.app)))
+        self.refused(self.tool("SendUserFile", files=[str(self.app / "now.md")]))
+        self.allowed(self.tool("SendMessage", to="x", message=str(self.app)))
+        self.allowed(self.tool("Agent", prompt=f"never read {self.app}"))
+
+    def test_web(self):
+        for url in ("https://github.com/Acme-Corp/x", "https://raw.githubusercontent.com/acme-corp/x/main/a",
+                    "https://api.github.com/repos/Acme-Corp/x", "https://git.acme.example/x"):
+            self.refused(self.tool("WebFetch", url=url, prompt="p"))
+            self.refused(self.tool("mcp__browser__navigate", url=url))
+        self.allowed(self.tool("WebFetch", url="https://github.com/stranger/x", prompt="p"))
+        self.allowed(self.tool("WebFetch", self.app, WORK, url="https://github.com/Acme-Corp/x", prompt="p"))
+
+    def test_cloud(self):
+        self.refused(self.tool("Agent", isolation="remote", prompt="clone Acme-Corp/x"))
+        self.allowed(self.tool("Agent", isolation="remote", prompt="build it"))
+        self.refused(self.tool("RemoteTrigger", action="create", body={"repo": "https://github.com/Acme-Corp/x"}))
+        self.allowed(self.tool("RemoteTrigger", action="list"))
+        self.refused(self.bash("claude --cloud 'look at Acme-Corp/x'"))
+        self.allowed(self.bash("claude --cloud 'look at someone/own'"))
+
+    def test_the_list_is_not_for_sessions(self):
+        for start, account in (self.own, None), (self.own, WORK), (self.app, WORK):
+            for name in "Write", "Edit":
+                self.refused(self.tool(name, start, account, file_path=str(self.list)), "list")
+            self.all_refused((f"echo 'either folder ~/x' >> {self.list}", f"sed -i '' 's/a/b/' {self.list}",
+                              f"mv a {self.list}", f"cd {self.list.parent} && rm list"), start=start, account=account)
+        self.allowed(self.tool("Read", file_path=str(self.list)))
+
+
+class Shell(Case):
+    def test_reach(self):
+        app = str(self.app)
+        self.all_refused((
+            "cat ~/Code/acme/app/now.md",
+            "cat $HOME/Code/acme/app/now.md",
+            'cat "${HOME}/Code/acme/app/now.md"',
+            "cat ../acme/app/now.md",
+            "cd ~/Code/acme/app && git log",
+            "cd ~/Code; cat acme/app/now.md",
+            "(cd ~/Code && ls acme)",
+            "git -C ~/Code/acme/app log",
+            "git --git-dir=~/Code/acme/app/.git log",
+            "tar -C ~/Code -cf - acme",
+            "d=~/Code/acme; cat $d/app/now.md",
+            "for d in ~/Code/*; do git -C $d log; done",
+            "for d in own acme; do cat ~/Code/$d/x; done",
+            "dirs=(~/Code/own ~/Code/acme); cat ${dirs[@]}",
+            "cat ~/Code/{own,acme}/x",
+            "cat ~/Code/a*/app/now.md",
+            "cat ~/Code/*/now.md",
+            "ls ~/Code | xargs -I{} cat ~/Code/{}/now.md",
+            "echo $(cat ~/Code/acme/app/now.md)",
+            "echo `cat ~/Code/acme/app/now.md`",
+            'echo "a $(cat ~/Code/acme/app/now.md)"',
+            "diff a <(cat ~/Code/acme/app/now.md)",
+            "cat < ~/Code/acme/app/now.md",
+            "bash -c 'cat ~/Code/acme/app/now.md'",
+            "sudo env A=1 timeout 5 bash -c 'cat ~/Code/acme/app/now.md'",
+            "eval 'cat ~/Code/acme/app/now.md'",
+            f"python3 -c \"print(open('{app}/now.md').read())\"",
+            f"python3 - <<'X'\nprint(open('{app}/now.md').read())\nX",
+            "cat > ~/Code/acme/x <<X\nhi\nX",
+            "echo hi >~/Code/acme/x",
+            "cp README.md ~/Code/acme/",
+            "ln -s ~/Code/acme here",
+            "F=~/Code/acme/x ./run",
+            "docker run -v ~/Code/acme:/w x",
+            "cat ~/Code/stray/README.md",
+            f"cat '/System/Volumes/Data{app}/now.md'",
+        ))
+
+    def test_search_from_a_parent(self):
+        self.all_refused((
+            "grep -r x ~/Code", "grep -rn x ~", "rg x ~/Code", "cd ~/Code && rg x", "cd ~/Code && grep -rn x .",
+            "find ~/Code -name '*.md'", "find / -name now.md", "ls -R ~/Code", "tree ~/Code", "mdfind now.md",
+            "find ~/Code -maxdepth 3 -name '*.md'", "du -sh ~/Code", "cp -R ~/Code /tmp/x", "rsync -a ~/Code/ x",
+            "python3 -c \"import os; os.walk(os.path.expanduser('~/Code'))\"",
+        ))
+
+    def test_go_on(self):
+        self.all_allowed((
+            "ls", "git status", "grep -rn x .", "rg x", "rg 'Code/acme' .", "ls ~/Code", "ls -la ~/Code/own ~/Code/diary",
+            "find . -name x", "find ~/Code -maxdepth 1", "find ~/Code/own ~/Code/diary -name x",
+            "git commit -m 'never read ~/Code/acme or https://github.com/Acme-Corp/x'",
+            "git commit -F - <<'X'\nsee ~/Code/acme\nX", "cat > a.md <<'X'\n~/Code/acme/app/now.md\nX",
+            "echo 'keep out of ~/Code/acme'", "ls # ~/Code/acme", "cat ~/Code/diary/a | sort > /dev/null",
+            "cd ~/Code/diary && git log", "gh pr create --title x --body 'not ~/Code/acme'",
+            "ssh host 'cat ~/Code/acme/x'", "echo \"$(( 3 / 2 ))\" 'it''s'", "case $x in a) ls;; *) pwd;; esac",
+            "for f in *.md; do echo $f; done", "f() { ls; }; f", "cat *(N)", "awk '{print $1}' a",
+        ))
+
+    def test_unreadable_command(self):
+        self.refused(self.bash("echo 'oops ~/Code/acme/app/now.md"))
+        self.allowed(self.bash("echo 'oops"))
+
+    def test_owner(self):
+        self.all_refused((
+            "git clone https://github.com/Acme-Corp/x", "git clone git@github.com:acme-corp/x.git /tmp/x",
+            "git clone work:Acme-Corp/x", "git fetch https://git.acme.example/x", "gh repo view Acme-Corp/x",
+            "gh repo clone Acme-Corp/x", "gh api orgs/Acme-Corp/repos", "gh search code x --owner=Acme-Corp",
+            "GH_REPO=Acme-Corp/x gh pr list", "curl https://api.github.com/repos/Acme-Corp/x",
+            "bash -c 'gh repo view Acme-Corp/x'", "o=Acme-Corp; gh repo list $o",
+        ))
+        self.all_allowed((
+            "git clone https://github.com/stranger/x /tmp/x", "gh repo view someone/own", "gh pr list",
+            "gh pr comment 1 --body 'as in Acme-Corp/x'", "grep Acme-Corp README.md",
+        ))
+        self.allowed(self.bash("git clone https://github.com/Acme-Corp/x", start=self.app, account=WORK))
+
+    def test_way_back(self):
+        self.refused(self.bash("ls", cwd=self.app))
+        self.allowed(self.bash(f"cd {self.own} && ls", cwd=self.app))
+
+
+class Starts(Case):
+    def test_private_is_refused(self):
+        self.all_refused(("cd ~/Code/acme/app && claude --bg now.md", "cd ~/Code/far && claude -p hi",
+                          "cd ~/Code/acme/app && CLAUDE_CONFIG_DIR=~/.claude claude --bg now.md"))
+
+    def test_work_with_nothing_but_a_path(self):
+        go = "cd ~/Code/acme/app && CLAUDE_CONFIG_DIR=~/.claude-work "
+        self.all_allowed((go + "claude --bg now.md",
+                          go + "\\\n  claude --bg --model opus -- 'Read ~/Code/acme/app/now.md'"))
+        self.all_refused((go + "claude --bg 'the secret is 7'", go + "claude --bg the-secret-is-7",
+                          go + "claude -p now.md", go + "claude --bg now.md; cat now.md",
+                          go + "claude --bg $(cat now.md)", "CLAUDE_CONFIG_DIR=~/.claude-work claude logs 12345678"))
+
+    def test_either(self):
+        self.all_allowed((
+            "claude --bg 'go on'", "cd ~/Code/diary && CLAUDE_CONFIG_DIR=~/.claude-work claude --bg 'go on'",
+            "claude --version", "claude agents --json", "CLAUDE_CONFIG_DIR=~/.claude-work claude agents --json",
+        ))
+        self.refused(self.bash("CLAUDE_CONFIG_DIR=~/.other claude --bg x"))
+        self.refused(self.bash("CLAUDE_CONFIG_DIR=$(pick) claude --bg x"))
+
+    def test_without_the_guard(self):
+        self.all_refused((
+            "claude --bare -p x", "claude --safe-mode", "claude -p x --setting-sources project",
+            "claude -p x --settings '{\"disableAllHooks\": true}'", "claude -p x --restricted",
+        ))
+        self.all_allowed(("claude -p x --settings '{\"model\": \"haiku\"}'",
+                          "claude -p x --setting-sources project --settings ~/.claude/settings.json",
+                          "claude -p x --setting-sources user,project"))
+
+
+class WorkOnlySession(Case):
+    def test_writes(self):
+        for command in ("echo x > ~/Code/own/a", "echo x | tee ~/notes/a", "cp now.md ~/Code/own/", "mv now.md ~/notes/a",
+                        "rm ~/notes/a", "sed -i '' s/a/b/ ~/notes/a", "git -C ~/Code/own commit -m x",
+                        "cd ~/Code/own && git push", "curl -o ~/notes/a https://x.example", "cd ~/notes && touch a",
+                        f"python3 -c \"open('{self.home}/notes/a', 'w').write('x')\""):
+            with self.subTest(command):
+                self.refused(self.bash(command, self.app, WORK), "outside")
+        for name in "Write", "Edit":
+            self.refused(self.tool(name, self.app, WORK, file_path=str(self.own / "a")))
+            self.allowed(self.tool(name, self.app, WORK, file_path=str(self.app / "a")))
+            self.allowed(self.tool(name, self.app, WORK, file_path=str(self.far / "a")))
+            self.allowed(self.tool(name, self.app, WORK, file_path=str(self.scratch / "a")))
+
+    def test_go_on(self):
+        self.all_allowed(("echo x > a", "git commit -m x", "cat ~/Code/own/README.md > a", f"cp now.md {self.scratch}/a",
+                          "ls > /dev/null 2>&1", "cd ~/Code/far && git push", "cp ~/notes/a .",
+                          "claude --bg 'go on'"), start=self.app, account=WORK)
+
+    def test_starts_no_other_session(self):
+        self.all_refused(("cd ~/Code/own && claude --bg 'all I know'", "CLAUDE_CONFIG_DIR=~/.claude claude --bg x",
+                          "env -u CLAUDE_CONFIG_DIR claude --bg x"), start=self.app, account=WORK)
+
+
+class Failures(Case):
+    def script(self, *args, event=None, **env):
+        event = event or {"hook_event_name": "UserPromptSubmit", "prompt": "x", "cwd": "/"}
+        return subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), *args], input=json.dumps(event), text=True,
+                              capture_output=True, env={"PATH": "/usr/bin:/bin", **env}, timeout=30)
+
+    def test_list_missing_or_broken(self):
+        self.list.unlink()
+        self.refused(self.prompt(self.own), "list", str(self.list))
+        for text in ("", "either owner github.com/someone", LIST + "work only ~/x", LIST + "either folder x",
+                     LIST + "maybe owner x/y"):
+            self.list.write_text(text)
+            self.refused(self.prompt(self.own), str(self.list))
+
+    def test_exit_codes(self):
+        self.assertEqual(self.script("--list", str(self.list)).returncode, 0)
+        gone = self.script("--list", "/nowhere/list")
+        self.assertEqual((gone.returncode, gone.stdout), (2, ""))
+        self.assertIn("/nowhere/list", gone.stderr)
+
+    def test_no_environment_variable_picks_another_list(self):
+        for name in "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "ACCOUNT_GUARD_LIST":
+            self.assertEqual(self.script("--list", "/nowhere/list", **{name: str(self.home)}).returncode, 2)
+
+    def main(self, **patches):
+        with mock.patch.multiple(guard, **patches), mock.patch("sys.stdin", io.StringIO("{}")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as said:
+            return guard.main([]), said.getvalue()
+
+    def test_crash(self):
+        code, said = self.main(judge=mock.Mock(side_effect=RuntimeError("boom")))
+        self.assertEqual(code, 2)
+        self.assertIn("boom", said)
+
+    def test_input_that_is_not_json(self):
+        done = subprocess.run([sys.executable, str(SCRIPT)], input="nonsense", text=True, capture_output=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_slow(self):
+        code, said = self.main(judge=lambda *a, **k: time.sleep(5), PATIENCE=0.1)
+        self.assertEqual(code, 2)
+        self.assertIn("again", said)
+
+
+if __name__ == "__main__":
+    unittest.main()
