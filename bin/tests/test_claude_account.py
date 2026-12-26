@@ -37,6 +37,8 @@ class Case(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()
         self.config = {"private": self.home / ".claude", "work": self.home / ".claude-work"}
+        for folder in self.config.values():
+            folder.mkdir()
         self.time = T0
         listed = self.home / ".local/share/claude-accounts/list"
         listed.parent.mkdir(parents=True)
@@ -169,6 +171,15 @@ class Pick(Case):
         self.list.unlink()
         code, answer = self.pick(self.mine)
         self.assertEqual((code, answer["account"]), (2, None))
+
+    def test_a_machine_with_one_account(self):
+        self.config["work"].rmdir()
+        self.list.unlink()
+        self.reading("private", 0, 50)
+        code, answer = self.pick(self.mine)
+        self.assertEqual((code, answer["account"]), (0, "private"))
+        self.assertNotIn("work", answer["why"])
+        self.assertEqual(self.pick(self.mine, "--account", "work")[0], 2)
 
 
 class Usage(Case):

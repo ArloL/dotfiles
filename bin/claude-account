@@ -133,6 +133,8 @@ def environment(account):
 
 def refusal(account, folder, prompt=""):
     """What the guard will say to a session of this account in this folder."""
+    if not os.path.isdir(config_dir(account)):
+        return f"this machine has no account {account}: {config_dir(account)} is missing."
     return judge({"hook_event_name": "UserPromptSubmit", "cwd": folder, "prompt": prompt}, environment(account))
 
 
@@ -286,7 +288,7 @@ def sessions():
         folders = guard.Folders(guard.List(list_path(), HOME), HOME, TEMPS)
     except guard.Refused:
         folders = None
-    veiled, found = caller() == "private", []
+    veiled, found = caller() == "private" and os.path.isdir(config_dir("work")), []
     for account in ACCOUNTS:
         for s in sorted(running(account), key=lambda s: str(s.get("name"))):
             found.append({"account": account, "name": "work session"} if veiled and hidden(account, s, folders) else
