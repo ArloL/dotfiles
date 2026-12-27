@@ -1,9 +1,13 @@
 import importlib.util
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -381,6 +385,24 @@ class Accounts(Case):
             with self.subTest(said=said):
                 self.pick(body)
                 self.assertIn(f"account   {said}\n", self.look("--usage", "95"))
+
+
+class SkillLine(Case):
+    """The skill's line for a step with a lease, stopped by a signal to the whole process group, as TaskStop does."""
+    def test_a_stopped_step_releases(self):
+        line = re.search(r"`(lease take .*; STEP\))`", (SCRIPT.parent.parent / "SKILL.md").read_text())[1]
+        self.program("lease", f"import sys; print(sys.argv[1], file=open({str(self.home / 'calls')!r}, 'a'))")
+        for shell in filter(shutil.which, ("zsh", "bash")):
+            for sent in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(shell=shell, sent=sent.name):
+                    (self.home / "calls").unlink(missing_ok=True)
+                    step = subprocess.Popen([shell, "-c", line.replace("STEP", "echo; sleep 30")], stdout=subprocess.PIPE, start_new_session=True,
+                                            env={"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"})
+                    step.stdout.readline()
+                    time.sleep(0.2)  # until `sleep` runs
+                    os.killpg(step.pid, sent)
+                    step.communicate(timeout=10)  # the end of the output: the trap has run too
+                    self.assertEqual((self.home / "calls").read_text().split(), ["take", "release"])
 
 
 class Help(Case):
