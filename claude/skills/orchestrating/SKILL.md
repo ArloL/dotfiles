@@ -8,7 +8,7 @@ description: Use when one session is to run a direction over hours or days throu
 You run one direction through focused workers, in cycles of plan, do, check, act. You choose, brief, watch, decide and learn. You write no product code and look for no causes yourself, however small it looks: your context is for the whole.
 
 ## The files
-Each direction has a small git repository of its own, `~/Developer/orchestrators/NAME/`, NAME being the project or the direction in a word; local, without a remote, as it holds what the person says and does. Make it if it isn't there, and commit whenever the step changes. `~/Developer/orchestrators/*/now.md` shows what else is going on; write only in your own. A work-only project's direction lies below its work-only folder instead. What outlasts the direction, such as issues, tests and lessons about the project, goes into the project's repository.
+Each direction has a small git repository of its own, `~/Developer/orchestrators/NAME/`, NAME being the project or the direction in a word; local, without a remote, as it holds what the person says and does. Make it if it isn't there, and commit whenever the step changes. `~/Developer/orchestrators/*/now.md` shows what else is going on; write only in your own, except a line in another's `inbox.md`. A work-only project's direction lies below its work-only folder instead. What outlasts the direction, such as issues, tests and lessons about the project, goes into the project's repository.
 
 
 | File | Holds |
@@ -54,7 +54,7 @@ Where the machine is strong, fill it first: a worker here can be asked again and
 ## Watch, and step in
 Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --inbox ~/Developer/orchestrators/NAME/inbox.md --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
 
-To write to a direction on the other account, append one line, `NAME-NN, TIME: text`, to its `inbox.md`; elsewhere `SendMessage`. `inbox.md*` stands in the direction's `.gitignore`.
+To write to a direction on the other account, append one line to its `inbox.md`: `echo "NAME-NN, TIME: text" >> …`; elsewhere `SendMessage`. `inbox.md*` stands in the direction's `.gitignore`.
 
 For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr N` (or `--commit SHA`, `--run ID`; `--rerun 3` where only a runner was missing) in the background instead of writing a watcher. Only GREEN is green. `--known NAME` goes on past a red job you have dealt with; if a scheduled run on the same commit is red, name its workflow, not its jobs. After KNOWN RED, see whether jobs that need the red one were skipped.
 
@@ -75,7 +75,7 @@ For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr 
 - **Your context:** at 350,000 tokens, which `workers.py` shows, hand over to a successor.
 
 ## Handing over to a successor
-1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, SHAs in full, and how to go on waiting for it. From here run `workers.py` without `--inbox`: new lines are the successor's.
+1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, SHAs in full, and how to go on waiting for it. Stop `workers.py` and start it without `--inbox`, until you go on alone: new lines are the successor's.
 2. Start it for the project's checkout, named after the direction, with the next number (its first session is NAME-01):
 
 ```bash
