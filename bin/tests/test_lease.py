@@ -121,7 +121,7 @@ class Taking(Case):
                 code, out = self.run_as("a", "take", *wanted, *worker, "--for", "5m", "--why", "second")
                 self.assertEqual((code, self.state()["leases"]), (75, before))
                 self.assertNotIn("TAKEN", out)
-                for text in ("this session holds", "already", "why-a", f"until {before[0]['until'][11:16]}", "lease extend", "own --worker"):
+                for text in ("this session holds", "already", "why-a", f"until {before[0]['until'][11:16]}", "lease extend", "If it still runs, take with a --worker of its own, then --wait queues"):
                     self.assertIn(text, out)
             self.run_as("a", "release", *worker)
 
@@ -568,7 +568,7 @@ class Order(Case):
             with mock.patch.object(lease.time, "sleep", side_effect=AssertionError("waits for itself")):
                 code, out = self.take("a", "simulator", "--need", "memory=3G", "--worker", "one", "--wait", "90m")
             self.assertEqual((code, self.state()["leases"], self.state()["queue"]), (75, before, []))
-            self.assertIn("`lease release --worker one memory` if that step has ended", out)
+            self.assertIn("If that step is over, `lease release --worker one memory`. If it still runs, take with a --worker of its own", out)
             for text in ("after waiting", "waiting up to", "estimated wait"):
                 self.assertNotIn(text, out)
 

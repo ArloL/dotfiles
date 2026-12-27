@@ -466,7 +466,7 @@ def describe_own(lease, config):
     worker = f" as --worker {lease['worker']}" if lease["worker"] else ""
     options = f"{worker and ' --worker ' + shlex.quote(lease['worker'])} {shlex.quote(lease['resource'])}"
     return (f"this session holds{size(lease, config) or ' it'} already{worker}: {lease['why']}; until {lease['until'][11:16]}. "
-            f"`lease release{options}` if that step has ended, `lease extend{options} --for …` prolongs it; two steps at a time each need their own --worker")
+            f"If that step is over, `lease release{options}`. If it still runs, take with a --worker of its own, then --wait queues; `lease extend{options} --for …` prolongs it")
 
 
 def describe_waiter(w):
