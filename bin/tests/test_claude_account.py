@@ -793,15 +793,26 @@ class Relay(Case):
         self.assertEqual((code, self.calls()), (2, []))
         self.assertIn("now.md", out)
 
-    def test_one_that_stays_busy_without_a_commit_is_at_its_end(self):
-        """Its own watchers in the background can keep it busy."""
-        self.old.now("busy")
+    def test_neither_busy_nor_shell_ends_a_turn(self):
+        """A worker or a command of its own in the background may run: stopping would end it."""
+        self.reading("work", 10, 40, h5_in=3 * HOUR, ago=0)  # room, so the start is now
+        for status in "busy", "shell":
+            with self.subTest(status):
+                self.tearDownSubtest()
+                self.old.now(status)
+                code, out = self.relay()
+                self.assertEqual((code, self.calls(), len(self.told)), (2, [], 1), out)
+                self.assertIn(f"({status})", out)
+                self.assertIn(f"({status})", self.told[0])
+
+    def test_it_is_stopped_once_idle(self):
+        self.old.now("shell")
         stopped = []
         self.when(lambda: self.calls("stop"), lambda: stopped.append(self.time))
-        self.when(lambda: self.time > T0 + 200, lambda: self.commit("one more"))
+        self.when(lambda: self.time > T0 + 900, lambda: self.old.now("idle"))
         self.takes_over()
         self.assertEqual(self.relay()[0], 0)
-        self.assertTrue(500 <= stopped[0] - T0 < 600, stopped)
+        self.assertGreater(stopped[0], T0 + 900)
 
     def test_called_off_before_the_stop(self):
         self.old.now("busy")
@@ -888,6 +899,30 @@ class Relay(Case):
         with mock.patch.object(account, "stop", late):
             code, out = self.relay()
         self.assertEqual((code, len(self.calls("--bg")), len(account.running("work"))), (0, 2, 1), out)
+
+    def test_a_takeover_counts_only_while_the_successor_runs(self):
+        stop = account.stop
+
+        def late(on, session):
+            if session["name"] == "own-08":
+                self.commit("own-08 has taken over")
+                Path(f"{self.claude}.broken").touch()
+            stop(on, session)
+        with mock.patch.object(account, "stop", late):
+            code, out = self.relay()
+        self.assertEqual((code, len(self.calls("--bg")), account.running("work")), (2, 3, []), out)
+        self.assertIn("nobody goes on", self.told[0])
+
+    def test_a_week_low_but_not_used_up_does_not_hold_it_up(self):
+        for name in "private", "work":
+            (self.config[name] / "usage/2027-01-15.jsonl").unlink()
+        self.reading("private", 99, 96, h5_in=3 * HOUR)
+        self.reading("work", 99, 96, h5_in=2 * HOUR)
+        began = []
+        self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
+        self.takes_over()
+        self.assertEqual(self.relay()[0], 0)
+        self.assertTrue(120 <= began[0] - T0 - 2 * HOUR < 200, began)
 
     def test_used_up_with_the_other_account_not_trusted(self):
         self.reading("work", 99, 40, h5_in=2 * HOUR, ago=0)
