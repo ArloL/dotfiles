@@ -558,6 +558,42 @@ class Order(Case):
                 self.assertEqual(self.take("b", "xcode", "--wait", "30s")[0], 0)
         self.assertEqual(self.state()["queue"], [])
 
+    def test_no_wait_for_what_it_holds_itself(self):
+        """A step was stopped without its release, and is run again."""
+        self.take("a", "--need", "memory=3G", "--worker", "one")
+        before = self.state()["leases"]
+        for minutes in (1, 30):  # within its estimate and overdue
+            self.time = T0 + minutes * MINUTE
+            self.active("a", self.time)
+            with mock.patch.object(lease.time, "sleep", side_effect=AssertionError("waits for itself")):
+                code, out = self.take("a", "simulator", "--need", "memory=3G", "--worker", "one", "--wait", "90m")
+            self.assertEqual((code, self.state()["leases"], self.state()["queue"]), (75, before, []))
+            self.assertIn("`lease release --worker one memory` if that step has ended", out)
+            for text in ("after waiting", "waiting up to", "estimated wait"):
+                self.assertNotIn(text, out)
+
+    def test_wait_ends_once_it_holds_it_itself(self):
+        """Two steps under one name by mistake, both waiting: the first gets it and keeps it."""
+        self.take("b", "xcode")
+
+        def first_gets_it(_):
+            if self.state()["leases"][0]["session"] == "id-a":
+                raise AssertionError("waits for itself")
+            self.run_as("b", "release")
+            self.take("a", "xcode", "--worker", "one")
+
+        with mock.patch.object(lease.time, "sleep", first_gets_it):
+            code, out = self.take("a", "xcode", "--worker", "one", "--wait")
+        self.assertEqual((code, [x["session"] for x in self.state()["leases"]], self.state()["queue"]), (75, ["id-a"], []))
+        self.assertIn("this session holds it already as --worker one", out)
+
+    def test_waits_for_what_its_other_steps_do_not_hold(self):
+        self.take("a", "simulator", "--worker", "one")
+        self.take("a", "--need", "memory=8G", "--worker", "two")
+        with mock.patch.object(lease.time, "sleep", lambda _: self.run_as("a", "release", "--worker", "two")):
+            self.assertEqual(self.take("a", "--need", "memory=3G", "--worker", "one", "--wait")[0], 0)
+        self.assertEqual([x["resource"] for x in self.state()["leases"]], ["simulator", "memory"])
+
     def test_wait_without_a_time_is_15_minutes(self):
         self.take("a", "xcode")
         with mock.patch.object(lease.time, "sleep", lambda _: self.run_as("a", "release")):
