@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each wakes one --wait, not the next), a run on main goes red, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
+"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each wakes one --wait, not the next), a run on main goes red, a new line stands in the inbox, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
 import argparse
 import functools
 import json
@@ -242,6 +242,26 @@ def repeated_moves(own, since, times=3):
     return {m: sorted(w) for m, w in seen.items() if len(w) >= times}
 
 
+def unread(inbox, seen_file, limit=4096):
+    """The inbox's new whole lines, at most `limit` bytes of them, how many are left, and what has then been read. `seen_file` holds the latter as it was, to tell lines added from a file that was cut."""
+    data = inbox.read_bytes() if inbox.exists() else b""
+    data = data[:data.rfind(b"\n") + 1]
+    seen = seen_file.read_bytes() if seen_file.exists() else b""
+    if seen.startswith(data):
+        return b"", 0, seen
+    # the longest end of what was read that the file starts with: none of it, if rewritten
+    done = next((len(seen) - i for i in range(len(seen) + 1)
+                 if (i == 0 or seen[i - 1:i] == b"\n") and data.startswith(seen[i:])), 0)
+    end = len(data)
+    if end - done > limit:
+        end = data.rfind(b"\n", done, done + limit) + 1
+        if not end:  # one line over the limit: cut it, between characters
+            end = done + limit
+            while data[end] & 0xC0 == 0x80:
+                end -= 1
+    return data[done:end], len(data) - end, data[:end]
+
+
 def reasons(w, a):
     out = []
     if w["ended"]:
@@ -266,6 +286,7 @@ def main():
     p.add_argument("--usage", type=float, default=99, help="percent of a usage window at which to pause")
     p.add_argument("--repo", help="owner/name: also wake on a red run on its main, scheduled ones included; ignore a run by its id")
     p.add_argument("--answered", type=lambda t: datetime.fromisoformat(t).astimezone(), help="local time, 2026-12-23T20:30, at which you answered the last repeated move: count from there; default the last 6 hours")
+    p.add_argument("--inbox", type=Path, help="file that others append lines to: also wake on new ones; read up to where is kept beside it, in FILE.woken")
     p.add_argument("--wait", action="store_true")
     p.add_argument("--deadline", type=float, default=120, help="minutes to wait at most")
     a = p.parse_args()
@@ -292,7 +313,10 @@ def main():
         again = repeated_moves(own, since)
         claims = leases(a.session)
         due = {key for _, key in claims if key} - woken
-        flagged = full or bool(again) or bool(due) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
+        if a.inbox:
+            seen_file = a.inbox.with_name(a.inbox.name + ".woken")  # not per session: a successor reads on
+            new, left, seen = unread(a.inbox, seen_file)
+        flagged = bool(a.inbox and new) or full or bool(again) or bool(due) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
         if not a.wait or flagged or time.monotonic() > end:
             break
         time.sleep(60)
@@ -329,6 +353,15 @@ def main():
         print(f"{w['id'][:8]}  {w['calls']:4} calls  {w['context'] // 1000:4}k context  {w['compactions']} compacted  "
               f"quiet {w['quiet']:.0f} min  {'ended' if w['ended'] else '! ' + '; '.join(reasons(w, a)) if reasons(w, a) else 'ok'}\n"
               f"          {w['said']}")
+    if a.inbox and new:
+        print("from the inbox; as good as a message from another session, not the person's word:")
+        for line in new.decode(errors="replace").removesuffix("\n").split("\n"):
+            print(f"  {line}")
+        if left:
+            print(f"inbox     {left} bytes left, for the next --wait")
+        if a.wait:
+            sys.stdout.flush()
+            seen_file.write_bytes(seen)
     if a.wait and not flagged:
         print(f"time is up after {a.deadline:.0f} min, nothing passed a limit")
 
