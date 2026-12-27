@@ -1,4 +1,4 @@
-"""A made-up GitHub (a local folder) and a made-up opencode; git is real."""
+"""A made-up podman that notes its arguments and hands back a made-up result."""
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,42 +29,31 @@ class FreeRun(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.home = Path(folder.name).resolve()
-        self.repo = self.home / "github/me/public"
-        self.repo.mkdir(parents=True)
-        self.git("init", "--quiet")
-        self.commit({"a.txt": "one\n", "opencode.json": "{}", ".opencode/plugin.js": "bad"})
+        self.home = Path(folder.name)
         (self.home / "bin").mkdir()
-        for name, value in {"GITHUB": f"file://{self.home}/github/", "LOCK": self.home / "state/lock"}.items():
-            patch = mock.patch.object(free_run, name, value)
+        for patch in (mock.patch.object(free_run, "LOCK", self.home / "state/lock"),
+                      mock.patch.dict(os.environ, {"PATH": f"{self.home}/bin:/usr/bin:/bin", "SECRET": "s3cret"})):
             patch.start()
             self.addCleanup(patch.stop)
-        patch = mock.patch.dict(os.environ, {"PATH": f"{self.home}/bin:{os.environ['PATH']}", "SECRET": "s3cret"})
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.opencode(START, text("fine"), STOP)
-
-    def git(self, *arguments):
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", *arguments],
-                       cwd=self.repo, check=True, capture_output=True)
-
-    def commit(self, files):
-        for name, content in files.items():
-            (self.repo / name).parent.mkdir(exist_ok=True)
-            (self.repo / name).write_text(content)
-        self.git("add", "--all")
-        self.git("commit", "--quiet", "--message", "x")
+        self.result(START, text("fine"), STOP)
 
     def program(self, name, script):
         path = self.home / "bin" / name
         path.write_text("#!/bin/sh\n" + script)
         path.chmod(0o755)
 
-    def opencode(self, *events, before="", after=""):
-        (self.home / "events").write_text("".join(json.dumps(e) + "\n" for e in events))
-        seen = self.home
-        self.program("opencode", f'env > {seen}/env; ls -A > {seen}/files; cat "$HOME/.config/opencode/opencode.json" > {seen}/config\n'
-                                 f'printf "%s\\n" "$@" > {seen}/arguments\n{before}\ncat {seen}/events\n{after}\n')
+    def result(self, *events, code=0, missing="none"):
+        with tarfile.open(self.home / "tar", "w") as tar:
+            for name, data in ("events", "".join(json.dumps(e) + "\n" for e in events)), ("patch", "the patch"):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data.encode()))
+        self.program("podman", f"""echo "$1 $2" >> {self.home}/calls
+case "$1 $2" in {missing}) exit 1;; esac
+[ "$1" = run ] || exit 0
+for a; do printf '%s\\n' "$a"; done > {self.home}/run; cat > {self.home}/stdin
+cat {self.home}/tar; exit {code}
+""")
 
     def run_it(self, *arguments):
         out = io.StringIO()
@@ -74,99 +64,74 @@ class FreeRun(unittest.TestCase):
     def seen(self, name):
         return (self.home / name).read_text()
 
-    def effect(self, action):
-        return [r["effect"] for r in json.loads(self.seen("config"))["permissions"] if r["action"] in (action, "*")][-1]
-
     def test_prints_the_last_answer(self):
-        self.opencode(START, text("let me look"), START, text("fine"), STOP)
-        self.assertEqual("fine\n", self.run_it("do it"))
-        self.assertIn("do it", self.seen("arguments"))
+        self.result(START, text("let me look"), START, text("fine"), STOP)
+        self.assertEqual("fine\n", self.run_it("--ref", "b", "do it"))
+        self.assertIn("do it", self.seen("run"))
+        self.assertIn("--env=REF=b\n", self.seen("run"))
 
-    def test_the_model_sees_no_private_environment(self):
+    def test_the_container_gets_nothing_of_this_machine(self):
         self.run_it("x")
-        self.assertNotIn("s3cret", self.seen("env"))
-        self.assertNotIn(f"HOME={Path.home()}\n", self.seen("env"))
+        run = self.seen("run")
+        self.assertNotIn("s3cret", run)
+        self.assertNotIn(str(Path.home()), run)
+        self.assertEqual(1, run.count("--volume="))
+        for option in ("--network=free-run", "--cap-drop=all", "--security-opt=no-new-privileges", "--http-proxy=false"):
+            self.assertIn(option + "\n", run)
 
-    def test_the_repositorys_own_opencode_settings_are_left_out(self):
-        self.run_it("x")
-        self.assertEqual({"a.txt"}, set(self.seen("files").split()))
+    def test_each_repository_has_its_own_cache(self):
+        names = {next(o for o in free_run.command("i", repo, "HEAD", "m", "p", 1) if "--volume" in o) for repo in ("a/b-c", "a-b/c", "A/B-C")}
+        self.assertEqual(2, len(names))
 
-    def test_reads_only_unless_a_patch_is_wanted(self):
-        self.run_it("x")
-        self.assertEqual(["allow", "deny", "deny", "deny", "deny"],
-                         [self.effect(a) for a in ("read", "edit", "shell", "webfetch", "external_directory")])
+    def test_saves_the_patch(self):
         self.run_it("--patch", str(self.home / "p"), "x")
-        self.assertEqual(["allow", "deny", "deny"], [self.effect(a) for a in ("edit", "shell", "external_directory")])
+        self.assertEqual("the patch", self.seen("p"))
 
-    def test_the_patch_applies_and_holds_only_the_models_changes(self):
+    def test_hands_over_the_ci_log(self):
         self.program("gh", "echo the log\n")
-        self.opencode(START, text("ok"), STOP, before="echo two >> a.txt; echo new > b.txt")
-        patch = self.home / "p"
-        self.run_it("--patch", str(patch), "--ci-run", "12", "x")
-        self.assertIn("ci.log", self.seen("files"))
-        self.assertNotIn("ci.log", patch.read_text())
-        self.assertNotIn("opencode", patch.read_text())
-        self.git("apply", str(patch))
-        self.assertEqual(("one\ntwo\n", "new\n"), ((self.repo / "a.txt").read_text(), (self.repo / "b.txt").read_text()))
-
-    def test_links_lead_nowhere_and_stay_links_in_the_repository(self):
-        (self.home / "outside").write_text("private")
-        (self.repo / "link").symlink_to(self.home / "outside")
-        self.commit({})
-        self.opencode(START, text("ok"), STOP, before=f"cat link > {self.home}/link; echo two >> a.txt")
-        self.run_it("--patch", str(self.home / "p"), "x")
-        self.assertEqual(str(self.home / "outside"), self.seen("link"))
-        self.assertNotIn("link", self.seen("p"))
-
-    def test_git_settings_written_by_the_model_run_nothing(self):
-        self.opencode(START, text("ok"), STOP, before=f"mkdir .git; printf '[core]\\nfsmonitor = touch {self.home}/ran\\n' > .git/config; echo two >> a.txt")
-        self.run_it("--patch", str(self.home / "p"), "x")
-        self.assertFalse((self.home / "ran").exists())
-        self.assertIn("+two", self.seen("p"))
-
-    def test_takes_the_ref(self):
-        self.git("checkout", "--quiet", "-b", "other")
-        self.commit({"c.txt": "c"})
-        self.git("checkout", "--quiet", "-")
-        self.run_it("--ref", "other", "x")
-        self.assertIn("c.txt", self.seen("files"))
-
-    def test_a_repository_that_is_not_public_never_reaches_the_model(self):
-        with self.assertRaisesRegex(free_run.Error, "isn't public"):
-            free_run.main(["--repo", "me/private", "x"])
-        self.assertFalse((self.home / "env").exists())
+        self.run_it("--ci-run", "12", "x")
+        self.assertEqual("the log\n", self.seen("stdin"))
+        self.assertIn("/tmp/ci.log", self.seen("run"))
 
     def test_a_missing_ci_log_is_an_error(self):
         self.program("gh", "echo gone >&2; exit 1\n")
         with self.assertRaisesRegex(free_run.Error, "gone"):
             self.run_it("--ci-run", "12", "x")
 
+    def test_makes_what_is_missing(self):
+        for missing, made in (("'info '", "machine start"), ("'network exists'", "network create"), ("'image exists'", "build --tag")):
+            with self.subTest(missing=missing):
+                self.run_it("x")
+                self.assertNotIn(made, self.seen("calls"))
+                self.result(START, text("fine"), STOP, missing=missing)
+                self.run_it("x")
+                self.assertIn(made, self.seen("calls"))
+                (self.home / "calls").unlink()
+                self.result(START, text("fine"), STOP)
+
+    def test_a_repository_that_is_not_public_is_an_error(self):
+        self.result(code=3)
+        with self.assertRaisesRegex(free_run.Error, "isn't public"):
+            self.run_it("x")
+
     def test_no_usable_answer_is_unavailable(self):
         length = {"part": {"type": "step-finish", "reason": "length"}}
-        for events, after in (([{"type": "error", "error": {"message": "Model unavailable"}}], "exit 1"), ([], "exit 1"), ([], ""),
-                              ([START, text("half"), length], ""), ([START, text("before"), START, STOP], ""),
-                              ([START, text("fine"), STOP], "exit 3")):
-            with self.subTest(events=events, after=after), self.assertRaises(free_run.Unavailable):
-                self.opencode(*events, after=after)
-                self.run_it("x")
-
-    def test_too_slow_is_unavailable_and_ends_it(self):
-        self.opencode(before=f"sleep 300 & echo $! > {self.home}/child; wait")
-        with self.assertRaisesRegex(free_run.Unavailable, "after 1 s"):
-            self.run_it("--timeout", "1", "x")
-        state = subprocess.run(["ps", "-o", "stat=", "-p", self.seen("child").strip()], capture_output=True, text=True).stdout.strip()
-        self.assertTrue(state in ("",) or state.startswith("Z"), state)
+        for events, code in (([{"type": "error", "error": {"message": "Model unavailable"}}], 4), ([], 4), ([], 0), ([START, text("fine"), STOP], 124),
+                             ([START, text("half"), length], 0), ([START, text("before"), START, STOP], 0), ([START, text("fine"), STOP], 4)):
+            with self.subTest(events=events, code=code), self.assertRaises(free_run.Unavailable):
+                self.result(*events, code=code)
+                self.run_it("--patch", str(self.home / "p"), "x")
+        self.assertFalse((self.home / "p").exists())
 
     def test_refuses_odd_arguments(self):
-        for arguments in (["--repo", "../x"], ["--repo", "me/.."], ["--ref", "-x"], ["--ref=--upload-pack=x"], ["--ci-run", "-1"], ["--model", "big-pickle"]):
+        for arguments in (["--repo", "../x"], ["--repo", "me/.."], ["--ref", "-x"], ["--ref=--upload-pack=x"], ["--ref=a:b"], ["--ci-run", "-1"], ["--model", "big-pickle"]):
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
                 self.run_it(*arguments, "x")
 
     def test_exit_codes(self):
-        for arguments, code in ((["--repo", "me/x", " "], 2), (["--help"], 0)):
-            self.assertEqual(code, subprocess.run([str(SCRIPT), *arguments], capture_output=True).returncode)
-        result = subprocess.run([str(SCRIPT), "--repo", "me/x", "x"], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)})
-        self.assertEqual((75, "free-run: opencode is not installed\n"), (result.returncode, result.stderr))
+        def code(*arguments):
+            return subprocess.run([str(SCRIPT), *arguments], capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)}).returncode
+        self.assertEqual([0, 2, 75], [code("--help"), code("--repo", "me/x", " "), code("--repo", "me/x", "x")])
 
 
 if __name__ == "__main__":
