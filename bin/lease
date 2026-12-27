@@ -440,7 +440,7 @@ def decide(state, me, needs, macos, length, config):
     if asked:
         options = (f" --worker {shlex.quote(me['worker'])}" if me["worker"] else "") + (" --macos" if macos else "")
         why.append("to ask the holder: " + " && ".join(f'lease ask {shlex.quote(n)}{options} --why "..."' for n in needs if n in asked))
-    if why:
+    if why and not needs.keys() & {x["resource"] for x in mine}:
         why.append("estimated wait: " + "; and ".join(waits))
     return why, stale
 
@@ -464,8 +464,9 @@ def describe(lease, config):
 
 def describe_own(lease, config):
     worker = f" as --worker {lease['worker']}" if lease["worker"] else ""
+    options = f"{worker and ' --worker ' + shlex.quote(lease['worker'])} {shlex.quote(lease['resource'])}"
     return (f"this session holds{size(lease, config) or ' it'} already{worker}: {lease['why']}; until {lease['until'][11:16]}. "
-            f"`lease extend{worker and ' --worker ' + shlex.quote(lease['worker'])} {shlex.quote(lease['resource'])} --for …` prolongs it; two workers each need their own --worker")
+            f"`lease release{options}` if that step has ended, `lease extend{options} --for …` prolongs it; two steps at a time each need their own --worker")
 
 
 def describe_waiter(w):
@@ -536,7 +537,9 @@ def take_or_wait(a, config):
             my_start = process_start(os.getpid())
         with changing(max(30, end - time.monotonic())) as state:
             why, stale = decide(state, me, needs, a.macos, length, config)
-            left = end - time.monotonic()
+            # only its own release would end that wait, and nobody but the caller can tell whether the step still runs
+            own = any(x["resource"] in needs and same_holder(x, me) for x in state["leases"])
+            left = 0 if own else end - time.monotonic()
             others = [w for w in state["queue"] if w["waiter"] != os.getpid()]
             if not why:
                 state["queue"] = others
@@ -563,7 +566,7 @@ def take_or_wait(a, config):
         if not why:
             return 0
         if first or left <= 0:
-            print("\n  ".join([f"BUSY{f' after waiting {show(a.wait)}' if a.wait and left <= 0 else ''}, nothing taken"] + why), flush=True)
+            print("\n  ".join([f"BUSY{f' after waiting {show(a.wait)}' if a.wait and left <= 0 and not own else ''}, nothing taken"] + why), flush=True)
         if left <= 0:
             return BUSY
         if first:
@@ -705,7 +708,7 @@ def main():
     command(take, "take all of these or none", names, length, why, worker, macos,
             (["--need"], {"action": "append", "default": [], "metavar": "memory=4G"}),
             (["--wait"], {"type": span, "nargs": "?", "const": span("15m"), "default": 0, "metavar": "TIME",
-                          "help": "queue up to this long, 15m if no TIME is given; run it in the background"}))
+                          "help": "queue up to this long, 15m if no TIME is given, but never for what I hold myself; run it in the background"}))
     command(extend, "add time to my leases, from now if they are overdue", names, length, worker)
     command(release, "give up my leases", names, worker)
     command(status, "who has what, who waits, who asks", (["--json"], {"action": "store_true"}))
