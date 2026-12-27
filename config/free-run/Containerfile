@@ -1,0 +1,20 @@
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+ && apt-get install --yes --no-install-recommends \
+      build-essential ca-certificates curl git jq procps ripgrep unzip xz-utils zip zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl --fail --silent --show-error --location https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh
+COPY mise.toml /etc/mise/config.toml
+# A download sometimes hangs for good, so each try has a limit
+RUN for try in 1 2 3 4; do timeout 90 mise install --system --yes && break; [ "$try" -lt 4 ] || exit 1; done \
+ && rm -rf /root/.cache /root/.local
+COPY inside.sh /usr/local/bin/inside
+RUN useradd --create-home model && install --directory --owner model /cache
+USER model
+WORKDIR /home/model
+# /cache is a volume for each repository, so that builds don't download everything again
+ENV MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS=/ MISE_DATA_DIR=/cache/mise \
+    MAVEN_USER_HOME=/cache/maven MAVEN_ARGS=-Dmaven.repo.local=/cache/maven/repository \
+    GRADLE_USER_HOME=/cache/gradle npm_config_cache=/cache/npm PIP_CACHE_DIR=/cache/pip UV_CACHE_DIR=/cache/uv \
+    GOMODCACHE=/cache/go CARGO_HOME=/cache/cargo
+CMD ["bash", "/usr/local/bin/inside"]
