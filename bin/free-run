@@ -1,0 +1,181 @@
+#!/usr/bin/python3 -I
+"""Gives a small job on a public GitHub repository to a free model on OpenCode Zen and prints the answer.
+
+The model gets a throwaway copy, fetched without credentials: what is private or not pushed can't be in it. It has no
+shell and no web, reads nothing outside the copy, and edits only with --patch. The prompt is sent as it is, so keep
+private things out of it. Exit codes: 0 done, 75 no usable answer from the model (take Haiku instead), 2 error."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+GITHUB = "https://github.com/"
+LOCK = Path.home() / ".local/state/free-run.lock"
+UNAVAILABLE = 75  # EX_TEMPFAIL, as lease
+# Only models with zero retention and no training, see https://opencode.ai/docs/zen/ (read 2026-12-27)
+MODELS = ["deepseek-v4.1-flash-free", "hy4-flash-free"]
+CONFIGS = ["opencode.json", "opencode.jsonc", ".opencode"]  # the repository's own could lift the limits
+
+
+class Error(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    pass
+
+
+def environment(home):
+    return {"HOME": str(home), "PATH": os.environ["PATH"], "TERM": "dumb", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0", "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
+
+
+def git(copy, home, *arguments):
+    """Keeps its data beside the copy: a .git/config that the model edits could run commands. Links become plain files, as
+    opencode would follow them out of the copy."""
+    try:
+        return subprocess.run(["git", f"--git-dir={copy.parent / 'git'}", f"--work-tree={copy}", "-c", "core.symlinks=false",
+                               "-c", "user.name=free-run", "-c", "user.email=free-run@localhost", *arguments], cwd=copy,
+                              env=environment(home), check=True, capture_output=True, timeout=300).stdout
+    except subprocess.CalledProcessError as e:
+        raise Error(f"git {arguments[0]}: {e.stderr.decode(errors='replace').strip()}")
+
+
+def fetch(repo, ref, ci_run, copy, home):
+    git(copy, home, "init", "--quiet")
+    try:
+        git(copy, home, "fetch", "--quiet", "--depth", "1", GITHUB + repo, ref)
+    except Error as e:
+        raise Error(f"{repo} at {ref} can't be read without a login, so it isn't public or doesn't exist ({e})")
+    git(copy, home, "checkout", "--quiet", "FETCH_HEAD")
+    for name in CONFIGS:
+        path = copy / name
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+    if ci_run:
+        log = subprocess.run(["gh", "run", "view", ci_run, "--repo", repo, "--log"], capture_output=True, timeout=120)
+        if log.returncode or not log.stdout:
+            raise Error(f"no log for run {ci_run}: {log.stderr.decode(errors='replace').strip()}")
+        (copy / "ci.log").write_bytes(log.stdout)
+    git(copy, home, "add", "--all", "--force")
+    git(copy, home, "commit", "--quiet", "--allow-empty", "--no-verify", "--message", "start")
+
+
+def configure(home, edit):
+    allowed = ["read", "grep", "glob"] + (["edit"] if edit else [])
+    rules = [("*", "deny")] + [(action, "allow") for action in allowed] + [("external_directory", "deny")]  # the last match wins
+    folder = home / ".config/opencode"
+    folder.mkdir(parents=True)
+    (folder / "opencode.json").write_text(json.dumps(
+        {"permissions": [{"action": action, "resource": "*", "effect": effect} for action, effect in rules]}))
+
+
+def ask(model, prompt, copy, home, timeout):
+    command = ["opencode", "run", "--standalone", "--format", "json", "--model", f"opencode/{model}", prompt]
+    p = subprocess.Popen(command, cwd=copy, env=environment(home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Unavailable(f"{model} wasn't done after {timeout} s")
+    finally:  # its server too
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+        p.stdout.close()
+        p.stderr.close()
+    answer, reason = "", None
+    for line in out.decode(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        part = event.get("part") or {}
+        if event.get("type") == "error":
+            raise Unavailable(f"{model}: {json.dumps(event.get('error'))}")
+        if part.get("type") == "text":
+            answer = part["text"]
+        elif part.get("type") == "step-start":
+            answer = ""  # what it said before its last step is no answer
+        elif part.get("type") == "step-finish":
+            reason = part.get("reason")
+    if p.returncode:
+        raise Unavailable(f"{model}: opencode ended with {p.returncode}: {err.decode(errors='replace').strip()[-500:]}")
+    if reason != "stop" or not answer.strip():
+        raise Unavailable(f"{model} gave no complete answer (it ended with {reason})")
+    return answer
+
+
+def repository(text):
+    if not re.fullmatch(r"[A-Za-z0-9-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+", text):
+        raise argparse.ArgumentTypeError("OWNER/NAME expected")
+    return text
+
+
+def ref(text):
+    if not text or text.startswith("-") or ":" in text:
+        raise argparse.ArgumentTypeError("a branch, a tag or a full SHA expected")
+    return text
+
+
+def run_id(text):
+    if not re.fullmatch(r"[0-9]+", text):
+        raise argparse.ArgumentTypeError("the run's number expected")
+    return text
+
+
+def main(arguments=None):
+    p = argparse.ArgumentParser(prog="free-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--repo", required=True, type=repository, metavar="OWNER/NAME")
+    p.add_argument("--ref", default="HEAD", type=ref, help="pushed branch, tag or full SHA; the default branch if not given")
+    p.add_argument("--ci-run", type=run_id, metavar="ID", help="put the log of this GitHub Actions run into the copy as ci.log")
+    p.add_argument("--patch", type=Path, metavar="FILE", help="let it edit, and write its changes here, for `git apply`")
+    p.add_argument("--model", choices=MODELS, default=MODELS[0])
+    p.add_argument("--timeout", type=int, default=300, metavar="SECONDS")
+    p.add_argument("prompt", help="the job, or - to read it from stdin")
+    a = p.parse_args(arguments)
+    prompt = sys.stdin.read() if a.prompt == "-" else a.prompt
+    if not prompt.strip():
+        raise Error("the prompt is empty")
+    if not shutil.which("opencode"):
+        raise Unavailable("opencode is not installed")
+    prompt = (f"The current directory is a copy of the GitHub repository {a.repo}. You can't run commands"
+              f"{'' if a.patch else ' or change files'}. Say so if something can't be found out.\n\n{prompt}")
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="free-run-") as folder, open(LOCK, "w") as lock:
+        copy, home = Path(folder).resolve() / "copy", Path(folder).resolve() / "home"
+        copy.mkdir()
+        home.mkdir()
+        fetch(a.repo, a.ref, a.ci_run, copy, home)
+        configure(home, bool(a.patch))
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one at a time, to stay clear of the free tier's limits
+        answer = ask(a.model, prompt, copy, home, a.timeout)
+        if a.patch:
+            git(copy, home, "add", "--all", "--force")
+            a.patch.write_bytes(git(copy, home, "diff", "--cached", "--binary", "--no-ext-diff", "HEAD"))
+    print(answer)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Unavailable as e:
+        print(f"free-run: {e}", file=sys.stderr)
+        sys.exit(UNAVAILABLE)
+    except Error as e:
+        print(f"free-run: {e}", file=sys.stderr)
+    except Exception as e:  # python's own exit code, 1, would say nothing
+        print(f"free-run: {type(e).__name__}: {e}", file=sys.stderr)
+    sys.exit(2)
