@@ -30,7 +30,7 @@ Two yeses, or it doesn't start. A closed task that comes back under a new number
 **What next,** the first that fits: finished work that waits is delivered; of known faults, a shared cause goes first, then the one met most often; none known: search, on the finished state; a trial only if you can say which decision its result changes.
 
 ## Workers
-**The brief** has one job: the goal in a sentence, how it knows it is done, what to read, what to leave alone, the limit (150 model calls or one compaction, 15 minutes of testing), and that "this can't be done, because …" is a good result. No session link in it: workers copy it into their commits. The report starts with at most ten lines: verdict, findings, what is open, where the evidence is. Read on only if the verdict surprises.
+**The brief** starts with the line `Job: NAME | build, mend, review, look or probe | PR or issue | trial it is part of, or none`, so that cost and result can be compared later. It has one job: the goal in a sentence, how it knows it is done, what to read, what to leave alone, the limit (150 model calls or one compaction, 15 minutes of testing), and that "this can't be done, because …" is a good result. No session link in it: workers copy it into their commits. The report starts with at most ten lines: verdict, findings, what is open, where the evidence is. Read on only if the verdict surprises.
 
 **Where and how many** depends on the machine and the project. Decide it at the start of a direction, write it with its reason into `direction.md`, and look again when either changes:
 - **What the machine has:** cores, memory, free now (macOS: `sysctl hw.ncpu hw.memsize`, `memory_pressure -Q`; Linux: `nproc`, `free`), whether the person is working on it.
@@ -49,7 +49,7 @@ Where the machine is strong, fill it first: a worker here can be asked again and
 
 **Merging:** the review's findings settled, the look good, every check green on that very commit; then as `direction.md` allows, and watched until it has reached the person.
 
-**Finished** means each finding has a line in the log: fixed, filed, or dropped and why.
+**Finished** means each finding has a line in the log: fixed, filed, or dropped and why. So has the job: `Done: NAME | merged as PR N, or dropped | repair rounds`; and any fault found after a merge: `Fault from PR N: …`.
 
 ## Watch, and step in
 Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
