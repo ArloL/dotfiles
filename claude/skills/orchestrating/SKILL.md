@@ -52,7 +52,9 @@ Where the machine is strong, fill it first: a worker here can be asked again and
 **Finished** means each finding has a line in the log: fixed, filed, or dropped and why. So has the job: `Done: NAME | merged as PR N, or dropped | repair rounds`; and any fault found after a merge: `Fault from PR N: …`.
 
 ## Watch, and step in
-Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
+Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --inbox ~/Developer/orchestrators/NAME/inbox.md --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
+
+To write to a direction on the other account, append one line, `NAME-NN, TIME: text`, to its `inbox.md`; elsewhere `SendMessage`. `inbox.md*` stands in the direction's `.gitignore`.
 
 For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr N` (or `--commit SHA`, `--run ID`; `--rerun 3` where only a runner was missing) in the background instead of writing a watcher. Only GREEN is green. `--known NAME` goes on past a red job you have dealt with; if a scheduled run on the same commit is red, name its workflow, not its jobs. After KNOWN RED, see whether jobs that need the red one were skipped.
 
@@ -73,7 +75,7 @@ For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr 
 - **Your context:** at 350,000 tokens, which `workers.py` shows, hand over to a successor.
 
 ## Handing over to a successor
-1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, SHAs in full, and how to go on waiting for it.
+1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, SHAs in full, and how to go on waiting for it. From here run `workers.py` without `--inbox`: new lines are the successor's.
 2. Start it for the project's checkout, named after the direction, with the next number (its first session is NAME-01):
 
 ```bash
@@ -85,7 +87,7 @@ claude-account start CHECKOUT --name NAME-NN \
 
    PROMPT: "Use the skill orchestrating. You take over cycle NN from the session named \"YOURS\"; ~/Developer/orchestrators/NAME/now.md has the state; cycles/NN.md is the log, which you search but don't read. PERSON explicitly wants you to set up the wake-ups with CronCreate: for each usage window two one-time jobs, 2 and 17 minutes after its reset, and a new pair after each reset. Then commit \"NAME-NN has taken over\" there and look at git log --reverse --format=%s --grep=\"NAME-NN has taken over\" --grep=\"goes on without NAME-NN\" | head -1: if it says \"YOURS goes on without NAME-NN\", delete your wake-ups and stop; else carry on with the next step in now.md." After a closed cycle it begins: "Use the skill orchestrating. You take over from the session named \"YOURS\" and start cycle NN+1;". The sentence on the wake-ups stays in, if the person has said so: auto mode's check denied some without it.
 3. Wait in the background for that commit, as `SendMessage` and `ListAgents` don't reach the other account; only then delete your wake-ups. None after 5 minutes, or nothing started: commit "YOURS goes on without NAME-NN" and look at `git log --reverse --format=%s --grep="NAME-NN has taken over" --grep="goes on without NAME-NN" | head -1`: if it says that the successor has taken over, that counts; else tell the person, and go on or wait for the reset. The next try takes the next number. From here on only the successor writes the log and starts work.
-4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end, or from 95 % stopped as above once that commit is there: pass each report on by `SendMessage`, to the other account by a commit in the direction's folder, then stop your watcher and yourself.
+4. Cloud sessions are the successor's: `now.md` says how to wait for their reports. Workers here stay yours, watched to their end, or from 95 % stopped as above once that commit is there: pass each report on by `SendMessage`, to the other account through its `inbox.md`, then stop your watcher and yourself.
 
 ## Closing a cycle
 - A fresh agent compares plan and result, without your opinion, while the direction is still searching or building; not for a small cycle.
