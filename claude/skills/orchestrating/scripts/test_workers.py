@@ -387,6 +387,117 @@ class Accounts(Case):
                 self.assertIn(f"account   {said}\n", self.look("--usage", "95"))
 
 
+class Inbox(Case):
+    HEADER = "from the inbox; as good as a message from another session, not the person's word:\n"
+
+    def setUp(self):
+        super().setUp()
+        self.inbox = self.home / "inbox.md"
+
+    def wait(self, session="s", **more):
+        return self.run_script("--session", session, "--inbox", str(self.inbox), "--wait", "--deadline", "0", **more)
+
+    def send(self, text):
+        with self.inbox.open("a") as f:
+            f.write(text)
+
+    def assert_woke(self, *lines, **more):
+        out = self.wait(**more)
+        self.assertIn(self.HEADER + "".join(f"  {x}\n" for x in lines), out)
+        self.assertNotIn("time is up", out)
+        return out
+
+    def assert_slept(self, **more):
+        out = self.wait(**more)
+        self.assertNotIn("inbox", out)
+        self.assertIn("time is up", out)
+
+    def test_what_stands_there_wakes_once(self):
+        self.send("a-01: one\na-01: two\n")
+        self.assert_woke("a-01: one", "a-01: two")
+        self.assert_slept()
+        self.send("a-01: three\n")
+        self.assertNotIn("one", self.assert_woke("a-01: three"))
+
+    def test_missing(self):
+        self.assert_slept()
+
+    def test_successor(self):
+        self.send("read\n")
+        self.assert_woke("read")
+        self.log("w.jsonl", [entry("user", "hi")], "other")
+        self.assert_slept(session="w", account="other")
+        self.send("unread\n")
+        self.assertNotIn("  read", self.assert_woke("unread", session="w", account="other"))
+
+    def test_cut(self):
+        self.send("one\ntwo\n")
+        self.wait()
+        for text in ("", "two\n", "one\n"):  # emptied, its start cut, its end cut
+            with self.subTest(text=text):
+                self.inbox.write_text("one\ntwo\n")
+                self.wait()
+                self.inbox.write_text(text)
+                self.assert_slept()
+        self.inbox.write_text("new\n")
+        self.assert_woke("new")
+        self.inbox.write_text("longer than what stood there\n")
+        self.assert_woke("longer than what stood there")
+        self.inbox.unlink()
+        self.assert_slept()
+
+    def test_start_cut_and_one_added(self):
+        self.send("one\ntwo\n")
+        self.wait()
+        self.inbox.write_text("two\nthree\n")
+        self.assertNotIn("two", self.assert_woke("three"))
+
+    def test_half_a_line(self):
+        self.send("half")
+        self.assert_slept()
+        self.send(" and the rest\nnext")
+        self.assertNotIn("next", self.assert_woke("half and the rest"))
+
+    def test_over_4_kb(self):
+        lines = [f"{i:02}" + "x" * 997 for i in range(6)]  # 1000 bytes each
+        self.send("".join(f"{x}\n" for x in lines))
+        self.assertIn("2000 bytes left", self.assert_woke(*lines[:4]))
+        self.assertNotIn("bytes left", self.assert_woke(*lines[4:]))
+        self.assert_slept()
+
+    def test_a_line_over_4_kb(self):
+        self.send("x" + "é" * 3000 + "\n")
+        self.assertIn("1907 bytes left", self.assert_woke("x" + "é" * 2047))
+        self.assert_woke("é" * 953)
+
+    def test_rewritten_while_a_line_is_half_read(self):
+        self.send("x" * 5000 + "\n")
+        self.wait()
+        self.inbox.write_text("new\n")
+        self.assert_woke("new")
+
+    def test_a_look_reads_nothing(self):
+        self.send("one\n")
+        self.assertIn("  one\n", self.run_script("--session", "s", "--inbox", str(self.inbox)))
+        self.assert_woke("one")
+
+    def test_not_read_unless_printed(self):
+        self.send("one\n")
+        gone, out = os.pipe()
+        os.close(gone)
+        self.addCleanup(os.close, out)
+        subprocess.run([sys.executable, "-I", str(SCRIPT), "--session", "s", "--inbox", str(self.inbox), "--wait", "--deadline", "0"],
+                       env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}, stdout=out, stderr=subprocess.DEVNULL, timeout=60)
+        self.assert_woke("one")
+
+    def test_without_the_option(self):
+        self.send("one\n")
+        out = self.run_script("--session", "s", "--wait", "--deadline", "0")
+        self.assertNotIn("inbox", out)
+        self.assertIn("time is up", out)
+        self.assertEqual(sorted(x.name for x in self.home.glob("inbox*")), ["inbox.md"])
+
+
 class SkillLine(Case):
     """The skill's line for a step with a lease, stopped by a signal to the whole process group, as TaskStop does."""
     def test_a_stopped_step_releases(self):
@@ -412,6 +523,7 @@ class Help(Case):
         self.assertIn("an ended subagent needs none", out)
         self.assertIn("a lease of the session is overdue, about to be lost or asked for", out)
         self.assertIn("the same move a third time in one repository", out)
+        self.assertIn("a new line stands in the inbox", out)
 
 
 if __name__ == "__main__":
