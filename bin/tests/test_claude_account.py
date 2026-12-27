@@ -632,6 +632,387 @@ class Start(Case):
             self.run_it("start", self.mine, "--name", "x", "--model=--bare", "--", "x")
 
 
+RELAY_STAND_IN = """#!/bin/sh
+here="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+echo "$1 $2 $3 ${CLAUDE_CONFIG_DIR##*/}" >> "$0.calls"
+if [ "$1" = stop ]; then
+  [ -e "$0.deaf" ] || for f in $(grep -l "\\"jobId\\": \\"$2\\"" "$here"/sessions/*.json); do kill "$(basename "$f" .json)"; done
+  exit 0
+fi
+[ -e "$0.broken" ] && { echo no network; exit 1; }
+for a; do last=$a; done
+printf %s "$last" > "$0.prompt"
+sleep 300 > /dev/null 2>&1 &
+echo $! >> "$0.pids"
+mkdir -p "$here/sessions" "$here/jobs/j$!"
+echo "{\\"pid\\": $!, \\"kind\\": \\"bg\\", \\"name\\": \\"$3\\", \\"jobId\\": \\"j$!\\", \\"status\\": \\"busy\\"}" > "$here/sessions/$!.json"
+echo "backgrounded"
+"""
+
+
+class Relay(Case):
+    """own-07 on work ends itself, own-08 comes after the reset; made-up time, real commits and processes."""
+    def setUp(self):
+        super().setUp()
+        self.claude.write_text(RELAY_STAND_IN)
+        self.addCleanup(self.end_started)
+        self.reading("private", 97, 40, h5_in=3 * HOUR)
+        self.reading("work", 96, 40, h5_in=2 * HOUR)
+        self.direction = self.home / "directions/own"
+        self.direction.mkdir(parents=True)
+        self.git("init", "--quiet")
+        self.commit("now.md is up to date")
+        self.old = self.session("own-07", "idle")
+        self.events, self.told, self.slept = [], [], 0
+        for name, value in {"sleep": self.pass_time, "ticks": lambda: self.time - self.slept, "detach": lambda log: 0,
+                            "notify": self.told.append}.items():
+            patch = mock.patch.object(account, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def end_started(self):
+        with contextlib.suppress(FileNotFoundError):
+            for pid in Path(f"{self.claude}.pids").read_text().split():
+                subprocess.run(["kill", pid], capture_output=True)
+
+    def pass_time(self, seconds):
+        self.time += seconds
+        time.sleep(0.02 if seconds < 60 else 0.001)  # for what really dies
+        for process in self.processes:
+            process.poll()
+        for event in [e for e in self.events if e[0]()]:
+            self.events.remove(event)
+            event[1]()
+
+    def mac_sleeps(self, hours):
+        self.time += hours * HOUR
+        self.slept += hours * HOUR
+
+    def when(self, condition, action):
+        self.events.append((condition, action))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.direction), "-c", "user.name=x", "-c", "user.email=x@example.org", *args],
+                              check=True, capture_output=True, text=True).stdout
+
+    def commit(self, text):
+        self.git("commit", "--quiet", "--allow-empty", "--message", text)
+
+    processes = ()
+
+    def session(self, name, status, on="work"):
+        process = subprocess.Popen(["sleep", "300"])
+        self.processes = [*self.processes, process]
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        file = self.config[on] / f"sessions/{process.pid}.json"
+        file.parent.mkdir(exist_ok=True)
+        entry = {"pid": process.pid, "kind": "bg", "name": name, "sessionId": f"id-{name}", "jobId": f"job-{name}"}
+        process.now = lambda status: file.write_text(json.dumps({**entry, "status": status}))
+        process.now(status)
+        return process
+
+    def calls(self, kind=""):
+        log = Path(f"{self.claude}.calls")
+        return [line for line in log.read_text().splitlines() if line.startswith(kind)] if log.exists() else []
+
+    def takes_over(self, after=1):
+        self.when(lambda: len(self.calls("--bg")) >= after, lambda: self.commit("own-08 has taken over"))
+
+    def relay(self, *args, prompt="go on", name="own-08", **env):
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "id-own-07", "CLAUDE_CONFIG_DIR": str(self.config["work"]), **env}
+        code, out, err = self.run_it("relay", self.mine, "--name", name, "--direction", self.direction, *args, "--", prompt, **env)
+        return code, out + err
+
+    def test_it_stops_itself_and_the_successor_comes_two_minutes_after_the_first_reset(self):
+        began = []
+        self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
+        self.takes_over()
+        code, out = self.relay()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), ["stop job-own-07  .claude-work", "--bg --name own-08 .claude-work"])
+        self.assertIsNotNone(self.old.poll())
+        self.assertTrue(120 <= began[0] - T0 - 2 * HOUR < 200, began)
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("own-08 has taken over", self.told[0])
+
+    def test_the_prompt_arrives_as_given(self):
+        self.takes_over()
+        prompt = """from "own-07"; it's $HOME `x` \\ %s\n--grep="a b" | head -1 *"""
+        self.assertEqual(self.relay(prompt=prompt)[0], 0)
+        self.assertEqual(Path(f"{self.claude}.prompt").read_text(), prompt)
+
+    def test_a_given_time(self):
+        began = []
+        self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
+        self.takes_over()
+        at = T0 // 60 * 60 + 5 * HOUR
+        self.assertEqual(self.relay("--at", time.strftime("%Y-%m-%d %H:%M", time.localtime(at)))[0], 0)
+        self.assertTrue(0 <= began[0] - at < 60, began)
+
+    def test_a_time_of_day_is_the_next_one(self):
+        day = time.localtime(T0 - HOUR)
+        self.assertEqual(account.moment(time.strftime("%H:%M", day)), T0 // 60 * 60 + 23 * HOUR)
+        for text in "soon", "25:00", "2020-01-01 10:00":
+            code, out = self.relay("--at", text)
+            self.assertEqual((code, self.calls()), (2, []), out)
+
+    def test_a_mac_that_slept_past_the_time(self):
+        self.when(lambda: self.calls("stop"), lambda: self.mac_sleeps(9))
+        self.takes_over()
+        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(len(self.calls("--bg")), 1)
+
+    def test_a_mac_that_sleeps_while_the_successor_begins(self):
+        def asleep():
+            self.mac_sleeps(3)
+            self.when(lambda: self.time > woke + 60, lambda: self.commit("own-08 has taken over"))
+            woke = self.time
+        self.when(lambda: self.calls("--bg"), asleep)
+        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.calls("stop"), ["stop job-own-07  .claude-work"])
+
+    def test_it_is_not_stopped_in_mid_turn_or_with_work_uncommitted(self):
+        self.old.now("busy")
+        stopped = []
+        self.when(lambda: self.calls("stop"), lambda: stopped.append(self.time))
+        (self.direction / "now.md").write_text("old")
+        self.git("add", "now.md")
+        self.commit("a file")
+        self.when(lambda: self.time > T0 + 100, lambda: (self.direction / "now.md").write_text("new"))
+        self.when(lambda: self.time > T0 + 200, lambda: self.old.now("idle"))
+        self.when(lambda: self.time > T0 + 900, lambda: self.git("commit", "--all", "--quiet", "--message", "last"))
+        self.takes_over()
+        self.assertEqual(self.relay()[0], 0)
+        self.assertGreater(stopped[0], T0 + 900)
+
+    def test_uncommitted_work_is_refused_at_once(self):
+        (self.direction / "now.md").write_text("old")
+        self.git("add", "now.md")
+        code, out = self.relay()
+        self.assertEqual((code, self.calls()), (2, []))
+        self.assertIn("now.md", out)
+
+    def test_one_that_stays_busy_without_a_commit_is_at_its_end(self):
+        """Its own watchers in the background can keep it busy."""
+        self.old.now("busy")
+        stopped = []
+        self.when(lambda: self.calls("stop"), lambda: stopped.append(self.time))
+        self.when(lambda: self.time > T0 + 200, lambda: self.commit("one more"))
+        self.takes_over()
+        self.assertEqual(self.relay()[0], 0)
+        self.assertTrue(500 <= stopped[0] - T0 < 600, stopped)
+
+    def test_called_off_before_the_stop(self):
+        self.old.now("busy")
+        self.when(lambda: self.time > T0 + 60, lambda: self.commit("own-07 goes on without own-08"))
+        self.assertEqual((self.relay()[0], self.calls()), (2, []))
+
+    def test_one_still_at_work_at_the_time_goes_on_alone(self):
+        self.old.now("busy")
+        (self.direction / "now.md").write_text("old")
+        self.git("add", "now.md")
+        self.commit("a file")
+        self.when(lambda: True, lambda: (self.direction / "now.md").write_text("new"))
+        self.assertEqual(self.relay()[0], 2)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("own-07", self.told[0])
+
+    def test_one_that_cannot_be_stopped_goes_on_alone(self):
+        Path(f"{self.claude}.deaf").touch()
+        self.assertEqual(self.relay()[0], 2)
+        self.assertEqual(self.calls("--bg"), [])
+        self.assertEqual(len(self.told), 1)
+
+    def test_nothing_starts_beside_another(self):
+        for text, action in {
+            "the old one, opened again": lambda: self.session("own-07", "idle", on="private"),
+            "one of the new name": lambda: self.session("own-08", "busy", on="private"),
+            "one of the new name that has taken over and ended": lambda: self.commit("own-08 has taken over"),
+            "one with another number": lambda: self.commit("own-09 has taken over"),
+            "called off": lambda: self.commit("own-07 goes on without own-08"),
+        }.items():
+            with self.subTest(text):
+                self.tearDownSubtest()
+                self.when(lambda: self.calls("stop"), action)
+                self.assertEqual(self.relay()[0], 2)
+                self.assertEqual(self.calls("--bg"), [])
+                self.assertEqual(len(self.told), 1)
+
+    def tearDownSubtest(self):
+        for process in self.processes:
+            process.kill()
+            process.wait()
+        Path(f"{self.claude}.calls").unlink(missing_ok=True)
+        self.time, self.events = T0, []
+        self.told.clear()
+        self.git("checkout", "--quiet", "--orphan", f"again{len(self.processes)}")
+        self.commit("now.md is up to date")
+        self.old = self.session("own-07", "idle")
+
+    def test_a_name_used_before_or_running_is_refused(self):
+        self.session("own-09", "idle", on="private")
+        self.commit("own-08 has taken over")
+        self.commit("own-05 goes on without own-06")
+        for name in "own-06", "own-07", "own-08", "own-09":
+            self.assertEqual((self.relay(name=name)[0], self.calls()), (2, []), name)
+
+    def test_a_failed_start_is_tried_again(self):
+        broken = Path(f"{self.claude}.broken")
+        broken.touch()
+        self.when(lambda: len(self.calls("--bg")) == 2, broken.unlink)
+        self.takes_over(after=3)
+        code, out = self.relay()
+        self.assertEqual((code, len(self.calls("--bg")), len(self.told)), (0, 3, 1), out)
+
+    def test_after_three_tries_it_says_so(self):
+        Path(f"{self.claude}.broken").touch()
+        code, out = self.relay()
+        self.assertEqual((code, len(self.calls("--bg")), len(self.told)), (2, 3, 1))
+        self.assertIn("no network", out)
+        self.assertIn("own-08", self.told[0])
+
+    def test_a_successor_that_does_not_take_over_is_stopped_before_the_next_try(self):
+        self.takes_over(after=2)
+        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual([c.split()[0] for c in self.calls()], ["stop", "--bg", "stop", "--bg"])
+        self.assertEqual(len(account.running("work")), 1)
+
+    def test_a_takeover_just_before_the_stop_does_not_hinder_the_next_try(self):
+        stop = account.stop
+
+        def late(on, session):
+            if session["name"] == "own-08":
+                self.commit("own-08 has taken over")
+            stop(on, session)
+        with mock.patch.object(account, "stop", late):
+            code, out = self.relay()
+        self.assertEqual((code, len(self.calls("--bg")), len(account.running("work"))), (0, 2, 1), out)
+
+    def test_used_up_with_the_other_account_not_trusted(self):
+        self.reading("work", 99, 40, h5_in=2 * HOUR, ago=0)
+        self.trust("private")
+        self.takes_over()
+        code, out = self.relay()
+        self.assertEqual((code, len(self.calls("--bg"))), (0, 1), out)
+
+    def test_one_that_cannot_be_stopped_is_the_last_try(self):
+        self.when(lambda: self.calls("--bg"), Path(f"{self.claude}.deaf").touch)
+        self.assertEqual(self.relay()[0], 2)
+        self.assertEqual(len(self.calls("--bg")), 1)
+
+    def test_used_up_again_at_the_time_it_waits_for_the_next_reset(self):
+        def used_up():
+            for name in "private", "work":
+                self.reading(name, 99, 50, h5_in=6 * HOUR, ago=-HOUR)
+        began = []
+        self.when(lambda: self.calls("stop"), used_up)
+        self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
+        self.takes_over()
+        self.assertEqual(self.relay()[0], 0)
+        self.assertGreater(began[0], T0 + 6 * HOUR)
+
+    def test_only_a_background_session_can_end_itself(self):
+        for env in {"CLAUDE_CODE_SESSION_ID": "id-other"}, {"CLAUDE_CODE_SESSION_ID": ""}:
+            self.assertEqual((self.relay(**env)[0], self.calls()), (2, []))
+
+    def test_what_start_would_refuse_is_refused_before_the_stop(self):
+        self.trust("work")
+        self.trust("private")
+        self.assertEqual((self.relay()[0], self.calls()), (2, []))
+        self.trust("work", self.mine)
+        self.assertEqual((self.relay(prompt=" ")[0], self.calls()), (2, []))
+
+    def test_without_a_reading_it_wants_a_time(self):
+        for name in "private", "work":
+            for log in (self.config[name] / "usage").iterdir():
+                log.unlink()
+        code, out = self.relay()
+        self.assertEqual((code, self.calls()), (2, []))
+        self.assertIn("--at", out)
+
+    def test_one_at_a_time_for_a_direction(self):
+        with account.waiting(str(self.direction)):
+            code, out = self.relay()
+        self.assertEqual((code, self.calls()), (2, []))
+        self.assertIn("waits already", out)
+
+    def test_a_fault_of_its_own_is_told_too(self):
+        with mock.patch.object(account, "stop", side_effect=OSError("odd")):
+            self.assertEqual(self.relay()[0], 2)
+        self.assertIn("odd", self.told[0])
+
+    def test_a_fault_in_the_start_is_a_failed_try(self):
+        self.takes_over(after=2)
+        with mock.patch.object(account, "shows_up", side_effect=[OSError("odd"), "j1"]):
+            code, out = self.relay()
+        self.assertEqual((code, len(self.calls("--bg"))), (0, 2), out)
+        self.assertIn("odd", out)
+
+    def test_in_a_process_of_its_own(self):
+        """Real time, real processes, only `claude`, the notification and the clock's start are made up."""
+        driver = self.home / "driver.py"
+        driver.write_text(f"""import importlib.machinery, importlib.util, sys, time
+l = importlib.machinery.SourceFileLoader("a", {str(SCRIPT)!r})
+a = importlib.util.module_from_spec(importlib.util.spec_from_loader("a", l))
+l.exec_module(a)
+began = time.time()
+a.HOME, a.now, a.POLL, a.AFTER_RESET = {str(self.home)!r}, lambda: {T0} + time.time() - began, 0.1, 0
+a.notify = lambda text: open(a.HOME + "/told", "w").write(text)
+sys.exit(a.main())
+""")
+        for name in "private", "work":
+            (self.config[name] / "usage/2027-01-15.jsonl").unlink()
+        self.reading("work", 96, 40, h5_in=3, ago=0)
+        self.reading("private", 96, 99, ago=0)
+        command = [sys.executable, "-B", str(driver), "relay", str(self.mine), "--name", "own-08", "--direction", str(self.direction), "--", "x"]
+        env = {**self.env, "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "id-own-07", "CLAUDE_CONFIG_DIR": str(self.config["work"])}
+        self.old.now("busy")
+        first, second = (subprocess.run(command, env=env, capture_output=True, text=True, timeout=30) for _ in range(2))
+        self.assertEqual((first.returncode, second.returncode), (0, 2), first.stderr + second.stderr)
+        self.assertIn("waits already", second.stderr)
+        self.assertEqual(self.calls(), [])
+        self.old.now("idle")
+        told = self.home / "told"
+        for _ in range(200):
+            self.old.poll()
+            if self.calls("--bg"):
+                self.commit("own-08 has taken over")
+                break
+            time.sleep(0.1)
+        for _ in range(100):
+            if told.exists() and told.read_text():
+                break
+            time.sleep(0.1)
+        log = next((self.home / ".local/state/claude-account").iterdir()).read_text()
+        self.assertEqual(told.read_text() if told.exists() else log, "own-08 has taken over from own-07")
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("work: own-08", log)
+
+
+class Detach(Case):
+    def test_out_of_reach_of_the_session(self):
+        """Claude Code ends the group of a command's shell and all below it by parent."""
+        seen, log = self.home / "seen", self.home / "log"
+        code = ("import importlib.machinery, importlib.util, os, sys\n"
+                f"l = importlib.machinery.SourceFileLoader('a', {str(SCRIPT)!r})\n"
+                "a = importlib.util.module_from_spec(importlib.util.spec_from_loader('a', l)); l.exec_module(a)\n"
+                f"pid = a.detach(open({str(log)!r}, 'a'))\n"
+                "if pid: print(pid); sys.exit()\n"
+                "import time; time.sleep(0.5); print('to the log')\n"
+                f"open({str(seen)!r}, 'w').write(f'{{os.getpid()}} {{os.getppid()}} {{os.getsid(0)}} {{os.getpgid(0)}}')\n")
+        shell = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, check=True)
+        for _ in range(100):
+            if seen.exists() and seen.read_text():
+                break
+            time.sleep(0.1)
+        pid, parent, session, group = map(int, seen.read_text().split())
+        self.assertEqual((pid, parent), (int(shell.stdout), 1))
+        self.assertEqual(session, group)
+        self.assertNotEqual(session, os.getsid(0))
+        self.assertIn("to the log", log.read_text())
+
+
 @contextlib.contextmanager
 def at(folder):
     before = os.getcwd()

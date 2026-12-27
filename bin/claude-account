@@ -7,6 +7,7 @@ five hours left, until 99 % of a window are used. Exit codes: 0 done, 75 wait fo
 3 started, but the session has not shown up: it may be running."""
 import argparse
 import contextlib
+import fcntl
 import glob
 import gzip
 import importlib.util
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import time
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -40,6 +41,12 @@ NO_ROOM = 75  # EX_TEMPFAIL, as lease
 PATIENCE = 10  # seconds for a new session to show up
 PATIENCE_WITH_ID = 60  # once claude has named its id, as this may be a busy machine
 MAY_RUN = 3
+AFTER_RESET = 120  # seconds
+POLL = 15
+QUIET = 300  # a session's own background tasks can keep it "busy": without a commit for so long its turn counts as ended
+TAKEOVER = 600  # for the successor's commit, on a busy machine too
+RETRY = 300
+TRIES = 3
 TEMPS = ("/tmp", "/var/tmp", "/var/folders")
 # All a new session gets, besides HOME, PATH, CLAUDE_CONFIG_DIR and MARKS: what else is here may belong to the caller's session or
 # project, passwords too, and the first start hands it to every later session, as the background service keeps it
@@ -290,6 +297,11 @@ def tools():
     return ":".join(kept) or "/usr/bin:/bin"
 
 
+def passed_on(account):
+    env = {k: v for k, v in os.environ.items() if PASSED_ON.fullmatch(k) or k in MARKS and MARK.fullmatch(v)}
+    return {**env, **environment(account), "HOME": HOME, "PATH": tools()}
+
+
 def noted(account):
     """The files Claude Code keeps on its sessions."""
     folder = glob.escape(config_dir(account))
@@ -318,8 +330,7 @@ def start(a):
     account = answer["account"]
     if not account:
         return tell(answer)
-    env = {k: v for k, v in os.environ.items() if PASSED_ON.fullmatch(k) or k in MARKS and MARK.fullmatch(v)}
-    env.update(environment(account), HOME=HOME, PATH=tools())
+    env = passed_on(account)
     model = ["--model", a.model] if a.model else []
     before = noted(account)
     with tempfile.TemporaryFile("w+", errors="replace") as said:  # no pipe: what claude leaves running may keep it open
@@ -399,6 +410,210 @@ def status(a):
     return 0
 
 
+# --- relay ---------------------------------------------------------------------------------
+
+def relay(a):
+    direction, checkout = existing(a.direction), existing(a.folder)
+    if not a.prompt.strip():
+        raise Error("the prompt is empty")
+    me = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    account, old = next(((n, s) for n in ACCOUNTS for s in running(n) if me and s.get("sessionId") == me), (None, None))
+    if not old or not old.get("jobId"):
+        raise Error("only a background session can end itself, and this isn't one")
+    if any(a.name == s.get("name") for n in ACCOUNTS for s in running(n)):
+        raise Error(f"{a.name} runs already")
+    if used := [c for c in commits(direction, "HEAD") if f"{a.name} has taken over" in c or f"goes on without {a.name}" in c]:
+        raise Error(f"{a.name} was used before: {used[0]}")
+    if changed := uncommitted(direction):
+        raise Error(f"commit first, in {tilde(direction)}:\n{changed}")
+    at = moment(a.at) if a.at else None
+    fresh = fresh_from(checkout, a.account)
+    if not (at or fresh):
+        raise Error("no reading of the usage, so no reset is known: name a time with --at")
+    at, base = at or fresh, head(direction)
+    with waiting(direction) as log:
+        print(f"{old['name']} is stopped once its turn has ended, {a.name} starts at {clock(at)}: end your turn now.\nlog: {tilde(log.name)}", flush=True)
+        pid = detach(log)
+        if pid:
+            print(f"to call it off: kill {pid}")
+            return 0
+        try:
+            say(f"{old['name']} on {account} ends, {a.name} at {iso(at)}, pid {os.getpid()}")
+            end(account, old, a.name, direction, base, at)
+            succeed(a, old["name"], direction, base, at)
+        except Exception as e:  # nobody else would hear of it
+            text, result = str(e) if isinstance(e, Error) else f"{a.name}: {type(e).__name__}: {e}", 2
+        else:
+            text, result = f"{a.name} has taken over from {old['name']}", 0
+        say(text)
+        notify(text)
+        return result
+
+
+def end(account, old, new, direction, base, at):
+    """Stop the old session once all is committed and its turn has ended."""
+    last, since, deadline = base, ticks(), max(at, now() + 2 * QUIET)
+    while True:
+        clear(old["name"], new, direction, base)
+        state = next((s.get("status") for s in running(account) if s.get("jobId") == old["jobId"]), None)
+        if not state:
+            return
+        if head(direction) != last:
+            last, since = head(direction), ticks()
+        if not uncommitted(direction) and (state != "busy" or ticks() - since >= QUIET):
+            return stop(account, old)
+        if now() >= deadline:
+            raise Error(f"{old['name']} is still at work, so it goes on and {new} isn't started")
+        sleep(POLL)
+
+
+def succeed(a, old, direction, base, at):
+    """Start the new session at that time, again if it doesn't take over; never beside another."""
+    tries = 0
+    while True:
+        while now() < at:  # by the clock; all other waits by ticks, which stand still while the Mac sleeps
+            sleep(min(60, at - now()))
+        clear(old, a.name, direction, base, own=tries > 0)
+        if any(s.get("name") in (old, a.name) for n in ACCOUNTS for s in running(n)):
+            raise Error(f"{old} or {a.name} runs already, nothing started")
+        tries += 1
+        say(f"start {a.name}, try {tries} of {TRIES}")
+        try:
+            result = start(a)
+        except Exception as e:
+            result = say(f"{type(e).__name__}: {e}") or 2
+        if result == NO_ROOM:
+            at, tries = (choose(existing(a.folder), a.account)["wait_until"] or now()) + AFTER_RESET, tries - 1
+            continue
+        until = ticks() + (TAKEOVER if result in (0, MAY_RUN) else RETRY)
+        while ticks() < until:
+            if any(f"{a.name} has taken over" in c for c in commits(direction, f"{base}..HEAD")):
+                return
+            sleep(POLL)
+        say(f"{a.name} hasn't taken over")
+        for name in ACCOUNTS:
+            for session in running(name):
+                if session.get("name") == a.name:
+                    stop(name, session)
+        if tries == TRIES:
+            raise Error(f"{a.name} hasn't taken over in {TRIES} tries, and {old} has ended: nobody goes on")
+
+
+def clear(old, new, direction, base, own=False):
+    """Raise if someone else has taken over since, or it was called off. own: the new one's commit is from an earlier try."""
+    for c in commits(direction, f"{base}..HEAD"):
+        if f"goes on without {new}" in c or "has taken over" in c and not (own and f"{new} has taken over" in c):
+            raise Error(f"{new} isn't started by {old}'s order, as {tilde(direction)} says: {c}")
+
+
+def stop(account, session):
+    said = subprocess.run(["claude", "stop", session["jobId"]], env=passed_on(account), stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, errors="replace", timeout=60)
+    say(f"stop {session['name']}: {(said.stdout + said.stderr).strip() or said.returncode}")
+    until = ticks() + 60
+    while ticks() < until:
+        if not any(s.get("jobId") == session["jobId"] for s in running(account)):
+            return
+        sleep(POLL)
+    raise Error(f"{session['name']} can't be stopped, so nothing more is started")
+
+
+def fresh_from(folder, wanted):
+    """When the first account has room again, None if that isn't known."""
+    answer = choose(folder, wanted)
+    names = [n for n, a in answer["accounts"].items() if a["allowed"] and n not in answer["trust_missing"] and wanted in (None, n)]
+    if not names:
+        raise Error(answer["why"])
+    times = []
+    for u in filter(None, (answer["accounts"][n]["usage"] for n in names)):
+        low = [u[w + "_resets"] for w, least in (("h5", ENOUGH_H5 - 1), ("d7", LOW_D7)) if u[w + "_left"] <= least]
+        times.append(max(low) + AFTER_RESET if low else now())
+    return min(times, default=None)
+
+
+def moment(text):
+    """A local time; one without a day is the next."""
+    for form in "%H:%M", "%Y-%m-%d %H:%M":
+        with contextlib.suppress(ValueError):
+            t, here = datetime.strptime(text, form), datetime.fromtimestamp(now())
+            if form == "%H:%M":
+                t = datetime.combine(here.date(), t.time())
+                t += timedelta(days=t <= here)
+            if t > here:
+                return t.timestamp()
+    raise Error(f"--at {text}: HH:MM or YYYY-MM-DD HH:MM, not in the past")
+
+
+def git(direction, *args):
+    done = subprocess.run(["git", "--no-optional-locks", "-C", direction, *args], env={"PATH": tools(), "HOME": HOME, "LC_ALL": "C"},
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+    if done.returncode:
+        raise Error(f"git in {tilde(direction)}: {done.stderr.strip()}")
+    return done.stdout.rstrip()
+
+
+def head(direction):
+    return git(direction, "rev-parse", "HEAD")
+
+
+def commits(direction, which):
+    return git(direction, "log", "--format=%s", which).splitlines()
+
+
+def uncommitted(direction):
+    return git(direction, "status", "--porcelain", "--untracked-files=no")
+
+
+@contextlib.contextmanager
+def waiting(direction):
+    """The log, locked, so that one waits per direction; the lock outlives the caller, as the waiting process holds it too."""
+    path = Path(HOME, ".local/state/claude-account", re.sub(r"[^\w.-]", "-", os.path.relpath(direction, HOME)) + ".log")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as log:
+        try:
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Error(f"one waits already for this direction: {tilde(str(path))}")
+        yield log
+
+
+def detach(log):
+    """Go on in a process that outlives the calling session. There 0, in the caller its pid.
+
+    Claude Code ends the process group of a command's shell and whatever is below it by parent: hence a session of its own,
+    and a second fork for the parent 1."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    ours, theirs = os.pipe()
+    if os.fork():
+        os.close(theirs)
+        with open(ours) as told:
+            pid = int(told.read())
+        os.wait()
+        return pid
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    os.write(theirs, str(os.getpid()).encode())
+    os.close(theirs)
+    os.close(ours)
+    os.chdir("/")
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    for source, target in (nothing, 0), (log.fileno(), 1), (log.fileno(), 2):
+        os.dup2(source, target)
+    return 0
+
+
+def say(text):
+    print(f"{iso(now())} {text}", flush=True)
+
+
+def notify(text):
+    with contextlib.suppress(OSError, subprocess.SubprocessError):  # the log has it too
+        subprocess.run(["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "claude-account"',
+                        "-e", "end run", text], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+
+
 def word(text):
     if not re.fullmatch(r"\w[][\w.:-]*", text):
         raise argparse.ArgumentTypeError(f"{text!r} is no name")
@@ -420,6 +635,11 @@ def main():
     as_json = ["--json"], {"action": "store_true"}
     command(pick, "the account for a session in DIR, and why", folder, account, as_json)
     command(start, "start a background session there", folder, (["--name"], {"required": True, "type": word}),
+            (["--model"], {"type": word}), account, (["prompt"], {"metavar": "-- PROMPT"}))
+    command(relay, "end the background session that runs this, its last act, and start its successor in DIR after the reset", folder,
+            (["--name"], {"required": True, "type": word, "help": "the successor"}),
+            (["--direction"], {"required": True, "metavar": "REPO", "help": "where it commits \"NAME has taken over\""}),
+            (["--at"], {"metavar": "TIME", "help": "HH:MM or YYYY-MM-DD HH:MM; else 2 min after the first reset that gives room"}),
             (["--model"], {"type": word}), account, (["prompt"], {"metavar": "-- PROMPT"}))
     command(status, "what is left of both accounts, and their running background sessions", as_json)
     a = p.parse_args()
