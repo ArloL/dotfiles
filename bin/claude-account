@@ -43,7 +43,7 @@ PATIENCE_WITH_ID = 60  # once claude has named its id, as this may be a busy mac
 MAY_RUN = 3
 AFTER_RESET = 120  # seconds
 POLL = 15
-QUIET = 300  # a session's own background tasks can keep it "busy": without a commit for so long its turn counts as ended
+GRACE = 600  # to end its turn, also when the start is now
 TAKEOVER = 600  # for the successor's commit, on a busy machine too
 RETRY = 300
 TRIES = 3
@@ -452,18 +452,18 @@ def relay(a):
 
 def end(account, old, new, direction, base, at):
     """Stop the old session once all is committed and its turn has ended."""
-    last, since, deadline = base, ticks(), max(at, now() + 2 * QUIET)
+    deadline = max(at, now() + GRACE)
     while True:
         clear(old["name"], new, direction, base)
         state = next((s.get("status") for s in running(account) if s.get("jobId") == old["jobId"]), None)
         if not state:
             return
-        if head(direction) != last:
-            last, since = head(direction), ticks()
-        if not uncommitted(direction) and (state != "busy" or ticks() - since >= QUIET):
+        changed = uncommitted(direction)
+        if state == "idle" and not changed:  # "busy" or "shell": a worker or command of its own may still run
             return stop(account, old)
         if now() >= deadline:
-            raise Error(f"{old['name']} is still at work, so it goes on and {new} isn't started")
+            why = f"not idle ({state})" if state != "idle" else "not committed"
+            raise Error(f"{old['name']} is still {why}, so it goes on and {new} isn't started")
         sleep(POLL)
 
 
@@ -487,7 +487,8 @@ def succeed(a, old, direction, base, at):
             continue
         until = ticks() + (TAKEOVER if result in (0, MAY_RUN) else RETRY)
         while ticks() < until:
-            if any(f"{a.name} has taken over" in c for c in commits(direction, f"{base}..HEAD")):
+            if any(f"{a.name} has taken over" in c for c in commits(direction, f"{base}..HEAD")) and \
+                    any(s.get("name") == a.name for n in ACCOUNTS for s in running(n)):
                 return
             sleep(POLL)
         say(f"{a.name} hasn't taken over")
@@ -526,7 +527,7 @@ def fresh_from(folder, wanted):
         raise Error(answer["why"])
     times = []
     for u in filter(None, (answer["accounts"][n]["usage"] for n in names)):
-        low = [u[w + "_resets"] for w, least in (("h5", ENOUGH_H5 - 1), ("d7", LOW_D7)) if u[w + "_left"] <= least]
+        low = [u[w + "_resets"] for w, least in (("h5", ENOUGH_H5 - 1), ("d7", USED_UP)) if u[w + "_left"] <= least]
         times.append(max(low) + AFTER_RESET if low else now())
     return min(times, default=None)
 
