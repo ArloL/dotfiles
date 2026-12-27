@@ -4,8 +4,10 @@
 It works in a throwaway Podman container with a full shell and internet: it can build, run tests and iterate. The container
 fetches the repository without credentials and gets nothing of this machine: no files, no logins, no local network. The
 prompt is sent as it is, so keep private things out of it. The patch is untrusted: read it before running it here.
-Exit codes: 0 done, 75 no usable answer from the model (take Haiku instead), 2 error."""
+In a Claude Code session it claims its memory with `lease`, if there is one. A Podman machine that it started it also stops.
+Exit codes: 0 done, 75 no memory free or no usable answer from the model (take Haiku instead), 2 error."""
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -13,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -25,6 +28,8 @@ UNAVAILABLE = 75  # EX_TEMPFAIL, as lease
 MODELS = ["deepseek-v4.1-flash-free", "hy4-flash-free"]
 NETWORK = "free-run"
 LOCAL = ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]  # home network and this Mac
+MEMORY = 4  # GB for the container
+NAME = f"free-run-{os.getpid()}"  # of the container and of the lease's worker
 PREPARATION = 900  # seconds for fetching the repository and its tools
 
 
@@ -46,11 +51,48 @@ def must(*arguments):
         raise Error(f"podman {' '.join(arguments[:2])}: {result.stderr.decode(errors='replace').strip()[-1500:]}")
 
 
+@contextlib.contextmanager
+def leased(amount, seconds):
+    if not shutil.which("lease") or not os.environ.get("CLAUDE_CODE_SESSION_ID"):  # only a session can hold one
+        yield
+        return
+    result = subprocess.run(["lease", "take", "--need", f"memory={amount}G", "--for", f"{seconds // 60 + 1}m", "--why", "free-run",
+                             "--worker", NAME], capture_output=True, text=True)
+    if result.returncode:
+        raise Unavailable(f"no lease on {amount} GB of memory: {(result.stdout + result.stderr).strip()}")
+    try:
+        yield
+    finally:
+        result = subprocess.run(["lease", "release", "memory", "--worker", NAME], capture_output=True, text=True)
+        if result.returncode:
+            print(f"free-run: the lease was not released: {(result.stdout + result.stderr).strip()}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def machine(seconds):
+    """Podman, running and with its memory leased: all of the machine's if it has to be started, else the container's."""
+    if not podman("info").returncode:
+        with leased(MEMORY, seconds):
+            yield
+        return
+    size = podman("machine", "inspect", "--format", "{{.Resources.Memory}}")
+    if size.returncode:
+        raise Error(f"Podman doesn't run and has no machine to start: {size.stderr.decode(errors='replace').strip()}")
+    with leased(-(-int(size.stdout) // 1024), seconds):
+        print("free-run: starting the Podman machine", file=sys.stderr)
+        try:
+            must("machine", "start")
+            yield
+        finally:
+            others = podman("ps", "--quiet")
+            if others.stdout.strip():
+                print("free-run: other containers are running, so the Podman machine stays on", file=sys.stderr)
+            elif podman("machine", "stop").returncode:
+                print("free-run: the Podman machine could not be stopped", file=sys.stderr)
+
+
 def prepare():
     """The image's name; builds it when its files have changed."""
-    if podman("info").returncode:
-        print("free-run: starting the Podman machine", file=sys.stderr)
-        must("machine", "start")
     if podman("network", "exists", NETWORK).returncode:
         must("network", "create", *(f"--route={net},blackhole" for net in LOCAL), NETWORK)
     content = b"".join(p.name.encode() + p.read_bytes() for p in sorted(FOLDER.iterdir()))
@@ -70,8 +112,8 @@ def ci_log(repo, run):
 
 def command(image, repo, ref, model, prompt, limit):
     settings = {"REPO": repo, "REF": ref, "MODEL": model, "JOB": prompt, "SECONDS_LIMIT": limit}
-    return ["run", "--rm", "--interactive", "--http-proxy=false", f"--network={NETWORK}", "--cap-drop=all",
-            "--security-opt=no-new-privileges", "--memory=4g", "--cpus=3", "--pids-limit=2000", f"--timeout={limit + PREPARATION}",
+    return ["run", "--rm", "--interactive", f"--name={NAME}", "--http-proxy=false", f"--network={NETWORK}", "--cap-drop=all",
+            "--security-opt=no-new-privileges", f"--memory={MEMORY}g", "--cpus=3", "--pids-limit=2000", f"--timeout={limit + PREPARATION}",
             f"--volume=free-run-{repo.lower().replace('/', '-')}-{hashlib.sha256(repo.lower().encode()).hexdigest()[:6]}:/cache",
             *(f"--env={name}={value}" for name, value in settings.items()), image]
 
@@ -134,7 +176,11 @@ def main(arguments=None):
     with open(LOCK, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one at a time, to stay clear of the free tier's limits
         log = ci_log(a.repo, a.ci_run) if a.ci_run else b""
-        result = podman(*command(prepare(), a.repo, a.ref, a.model, prompt, a.timeout), input=log)
+        with machine(a.timeout + PREPARATION):
+            try:
+                result = podman(*command(prepare(), a.repo, a.ref, a.model, prompt, a.timeout), input=log)
+            finally:  # it would outlive this program
+                podman("rm", "--force", "--ignore", "--time=0", NAME)
     errors = result.stderr.decode(errors="replace").strip()[-1500:]
     if result.returncode == 3:
         raise Error(f"{a.repo} at {a.ref} can't be read without a login, so it isn't public or doesn't exist: {errors}")
@@ -152,7 +198,13 @@ def main(arguments=None):
     return 0
 
 
+def end(number, _):
+    sys.exit(128 + number)  # unlike the signal itself, this cleans up
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, end)
+    signal.signal(signal.SIGHUP, end)
     try:
         sys.exit(main())
     except Unavailable as e:

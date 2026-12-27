@@ -32,7 +32,7 @@ class FreeRun(unittest.TestCase):
         self.home = Path(folder.name)
         (self.home / "bin").mkdir()
         for patch in (mock.patch.object(free_run, "LOCK", self.home / "state/lock"),
-                      mock.patch.dict(os.environ, {"PATH": f"{self.home}/bin:/usr/bin:/bin", "SECRET": "s3cret"})):
+                      mock.patch.dict(os.environ, {"PATH": f"{self.home}/bin:/usr/bin:/bin", "SECRET": "s3cret", "CLAUDE_CODE_SESSION_ID": ""})):
             patch.start()
             self.addCleanup(patch.stop)
         self.result(START, text("fine"), STOP)
@@ -49,11 +49,18 @@ class FreeRun(unittest.TestCase):
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data.encode()))
         self.program("podman", f"""echo "$1 $2" >> {self.home}/calls
-case "$1 $2" in {missing}) exit 1;; esac
+case "$1 $2" in {missing}) exit 1;; "machine inspect") echo 8192;; "ps --quiet") cat {self.home}/others 2>/dev/null;; esac
 [ "$1" = run ] || exit 0
 for a; do printf '%s\\n' "$a"; done > {self.home}/run; cat > {self.home}/stdin
 cat {self.home}/tar; exit {code}
 """)
+
+    def lease(self, code=0):
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "s"
+        self.program("lease", f'echo "lease $*" >> {self.home}/calls; [ "$1" = release ] || exit {code}\n')
+
+    def calls(self, *starts):
+        return [c for c in self.seen("calls").splitlines() if c.startswith(starts)]
 
     def run_it(self, *arguments):
         out = io.StringIO()
@@ -108,6 +115,47 @@ cat {self.home}/tar; exit {code}
                 self.assertIn(made, self.seen("calls"))
                 (self.home / "calls").unlink()
                 self.result(START, text("fine"), STOP)
+
+    def test_leases_the_containers_memory_if_the_machine_runs(self):
+        self.lease()
+        self.run_it("--timeout", "60", "x")
+        self.assertEqual([f"lease take --need memory=4G --for 17m --why free-run --worker {free_run.NAME}", "run --rm",
+                          f"lease release memory --worker {free_run.NAME}"], self.calls("lease", "run", "machine"))
+
+    def test_leases_the_whole_machine_if_it_starts_it_and_stops_it_before_the_release(self):
+        self.lease()
+        self.result(START, text("fine"), STOP, missing="'info '")
+        self.run_it("x")
+        steps = [c.split(" --")[0] for c in self.calls("lease", "run", "machine s")]
+        self.assertEqual(["lease take", "machine start", "run", "machine stop", "lease release memory"], steps)
+        self.assertIn("memory=8G", self.seen("calls"))
+
+    def test_no_memory_is_unavailable_and_starts_nothing(self):
+        self.lease(code=75)
+        self.result(missing="'info '")
+        with self.assertRaisesRegex(free_run.Unavailable, "no lease on 8 GB"):
+            self.run_it("x")
+        self.assertEqual([], self.calls("machine s", "run", "lease release"))
+
+    def test_outside_a_session_there_is_no_lease(self):
+        self.lease()
+        os.environ["CLAUDE_CODE_SESSION_ID"] = ""
+        self.run_it("x")
+        self.assertEqual([], self.calls("lease"))
+
+    def test_the_machine_stays_on_for_other_containers(self):
+        self.result(START, text("fine"), STOP, missing="'info '")
+        (self.home / "others").write_text("abc")
+        self.run_it("x")
+        self.assertEqual(["machine start"], self.calls("machine s"))
+
+    def test_cleans_up_after_a_failure(self):
+        self.lease()
+        self.result(code=3, missing="'info '")
+        with self.assertRaises(free_run.Error):
+            self.run_it("x")
+        self.assertEqual(["rm --force", "machine stop"], self.calls("rm", "machine stop"))
+        self.assertEqual(1, len(self.calls("lease release")))
 
     def test_a_repository_that_is_not_public_is_an_error(self):
         self.result(code=3)
