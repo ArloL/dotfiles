@@ -145,7 +145,7 @@ def leases(session):
             due = f"{left / 60:.0f} min left" if left >= 0 else f"overdue by {-left / 60:.0f} min"
             # `lease` gives it away at its end if the session has been quiet for 10 min; 2 of them are for our polls
             lost = left <= 180 and left + (x.get("seconds_quiet") or 0) >= 480
-            key = f"end {name} {x['until']}" if left < 0 or lost else None
+            key = f"{'end' if left < 0 else 'soon'} {name} {x['until']}" if left < 0 or lost else None
             lines.append((f"{name}, {due}, for {x['why']}  {'! extend or release it' if key else 'ok'}", key))
         asked = [(r["resource"], r["by"], r["why"], r["since"], True) for r in state["requests"]]
         asked += [(n, w, w["why"], w["since"], False) for w in state["queue"] for n in w["needs"]]

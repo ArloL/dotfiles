@@ -272,6 +272,12 @@ class Leases(Case):
                 self.state(lease(left=left, seconds_quiet=quiet, until=f"{left} {quiet}"))
                 self.assertEqual(wakes, "time is up" not in self.wait())
 
+    def test_about_to_be_lost_and_overdue_wake_once_each(self):
+        for left, wakes in ((120, True), (60, False), (-60, True), (-960, False)):
+            with self.subTest(left=left):
+                self.state(lease(left=left, seconds_quiet=500))
+                self.assertEqual(wakes, "time is up" not in self.wait())
+
     def test_looking_is_not_waking(self):
         self.state(lease(left=-60))
         self.run_script("--session", "s")
