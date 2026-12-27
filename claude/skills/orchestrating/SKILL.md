@@ -30,13 +30,13 @@ Two yeses, or it doesn't start. A closed task that comes back under a new number
 **What next,** the first that fits: finished work that waits is delivered; of known faults, a shared cause goes first, then the one met most often; none known: search, on the finished state; a trial only if you can say which decision its result changes.
 
 ## Workers
-**The brief** has one job: the goal in a sentence, how it knows it is done, what to read, what to leave alone, the limit (150 model calls or one compaction, 15 minutes of testing), and that "this can't be done, because …" is a good result. The report starts with at most ten lines: verdict, findings, what is open, where the evidence is. Read on only if the verdict surprises.
+**The brief** has one job: the goal in a sentence, how it knows it is done, what to read, what to leave alone, the limit (150 model calls or one compaction, 15 minutes of testing), and that "this can't be done, because …" is a good result. No session link in it: workers copy it into their commits. The report starts with at most ten lines: verdict, findings, what is open, where the evidence is. Read on only if the verdict surprises.
 
 **Where and how many** depends on the machine and the project. Decide it at the start of a direction, write it with its reason into `direction.md`, and look again when either changes:
 - **What the machine has:** cores, memory, free now (macOS: `sysctl hw.ncpu hw.memsize`, `memory_pressure -Q`; Linux: `nproc`, `free`), whether the person is working on it.
 - **What one job of this project takes:** run the first worker alone and note the load and the memory while its build and tests run. Start with half of what would fit, but at least one.
 - **What exists only once:** the screen, always; a simulator or device, a fixed port, a test database, a login. One worker at a time on each, whatever the number.
-- **Other directions use the same machine.** Where the command `lease` exists, each step claims what it uses, no more, and releases it at its end: `screen`, `xcode`, `simulator`, and memory from 1 GB on. The brief says so, with one line for each step: `lease take xcode --need memory=4G --macos --for 15m --why "build" --worker NAME && (trap 'lease release xcode memory --worker NAME' EXIT; trap 'exit 143' TERM INT HUP; STEP)` for the build, likewise with `screen` for the look. BUSY for more than a few minutes: what Linux can do goes to the cloud, what needs macOS waits in the background with `--wait`.
+- **Other directions use the same machine.** Where the command `lease` exists, each step claims what it uses, no more, and releases it at its end: `screen`, `xcode`, `simulator`, and memory from 1 GB on. The brief says so, with one line for each step: `lease take xcode --need memory=4G --macos --for 15m --why "build" --worker NAME && (trap 'lease release xcode memory --worker NAME' EXIT; trap 'exit 143' TERM INT HUP; STEP)` for the build, likewise with `screen` for the look. Steps that run side by side need a `--worker` name each, or the first to end releases the other's. BUSY for more than a few minutes: what Linux can do goes to the cloud, what needs macOS waits in the background with `--wait`.
 - **How many you can follow:** reports that wait for you gain nothing. The usage limits bound everything, here and in the cloud.
 
 Where the machine is strong, fill it first: a worker here can be asked again and wakes you itself. The cloud (skill `cloud-sessions`; needs the project on GitHub and work that Linux can do) takes what comes on top; where the machine is weak, or the person needs it, it takes most.
@@ -67,10 +67,11 @@ For CI, run `python3 -I <this skill>/scripts/watch_ci.py --repo OWNER/NAME --pr 
 
 ## Limits
 - **Usage:** run close to it, then wait; the week's limit counts as the hours' does. Before the first worker, set two one-time `CronCreate` jobs per window, 2 and 17 minutes after its reset. From 95 %: no job that wouldn't finish. Where the command `claude-account` exists, ask `claude-account pick CHECKOUT`: if it names the other account with `room`, finish the step and hand over to it; else go on here. From 99 %, in this order: see that the wake-ups stand, with one 2 minutes after the time that `claude-account pick` names, or else the other account's next reset in `claude-account status`, if that is earlier; have each worker commit, write its next step and stop, bring `now.md` up to date, end the turn.
+- **A long pause:** if that reset is more than an hour off, your context is over 150,000 tokens and `claude-account relay --help` works, don't wait: waking would read all of it in again, uncached, and a fresh session gets by on less. Once the running jobs are done, at the latest at 99 %: workers and `now.md` as above, commit, and as your last act `claude-account relay CHECKOUT --name NAME-NN --direction ~/Developer/orchestrators/NAME --model claude-opus-5-6 -- "PROMPT"`, PROMPT as in a handover; then end the turn. It stops you, starts the successor after the reset and tells the person how it went. If it refuses, wait as above.
 - **Your context:** at 350,000 tokens, which `workers.py` shows, hand over to a successor.
 
 ## Handing over to a successor
-1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, and how to go on waiting for it.
+1. Finish the step. Bring `now.md` up to date and commit it: what runs, on which branch, with which report file, SHAs in full, and how to go on waiting for it.
 2. Start it for the project's checkout, named after the direction, with the next number (its first session is NAME-01):
 
 ```bash
