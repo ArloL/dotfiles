@@ -42,6 +42,8 @@ Two yeses, or it doesn't start. A closed task that comes back under a new number
 Where the machine is strong, fill it first: a worker here can be asked again and wakes you itself. The cloud (skill `cloud-sessions`; needs the project on GitHub and work that Linux can do) takes what comes on top; where the machine is weak, or the person needs it, it takes most.
 
 **Which model:** expensive where a mistake stays hidden, cheap where a test or a review catches it.
+- **Cheap, so Haiku or a free model:** much to read and a short answer that is quick to check (why a CI run is red, where something is used), and small, clearly described edits that tests cover. Causes, reviews and decisions stay with the expensive one.
+- **Free,** where the command `free-run` exists and the repository is public: `free-run --repo OWNER/NAME [--ref BRANCH] [--ci-run ID] [--patch FILE] "JOB"`. It sees only what is pushed and runs nothing: check the answer, apply the patch and run the tests yourself or have a worker do it. The job is sent to an outside provider: nothing private or from work in it. Exit code 75: give the job to Haiku, don't try again.
 
 **Whoever built it doesn't judge it.** As soon as a build is done, its PR, its review and a look at the result start together. A fresh reviewer gets the task, the diff and the checks, not the builder's report. It says of each finding whether the person would meet it in a normal week; only those hold a merge, whatever the reviewer's verdict says: you decide.
 
