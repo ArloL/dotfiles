@@ -119,12 +119,55 @@ class KillGuard(unittest.TestCase):
         with mock.patch.object(guard.Processes, "is_claude", lambda _, pid: pid == os.getpid()):
             self.assertEqual(self.call("pkill", "-x", self.marker)[:2], (0, [(p.pid, 15)]))
 
+    def test_child_of_another_claude(self):
+        p = self.start(sys.executable, "-c", PARENT, self.marker, session="", stdout=subprocess.PIPE)
+        child = int(p.stdout.readline())
+        self.addCleanup(os.kill, child, signal.SIGKILL)
+        with mock.patch.object(guard.Processes, "is_claude", lambda _, pid: pid in (p.pid, os.getpid())):
+            self.assertRefused(self.call("pkill", "-x", self.marker), f"{child} ")
+
+    def test_below_an_app(self):
+        """`open` leaves an app to launchd, with the session's environment."""
+        app = self.python(f"{self.marker}-app")
+        child = self.python(self.marker)
+        real, processes = guard.arguments, guard.Processes
+
+        def opened(program):
+            def arguments(pid):
+                return (program, *real(pid)[1:]) if pid == app.pid else real(pid)
+
+            def snapshot():
+                p = processes()
+                p.all[app.pid] = (1, *p.all[app.pid][1:])
+                p.all[child.pid] = (app.pid, *p.all[child.pid][1:])
+                return p
+            return mock.patch.multiple(guard, arguments=arguments, Processes=snapshot)
+
+        home = guard.pwd.getpwuid(os.getuid()).pw_dir
+        for folder in ("/Applications", "/Applications/Utilities", f"{home}/Applications", "/System/Applications/Utilities"):
+            with self.subTest(folder), opened(f"{folder}/Some App.app/Contents/MacOS/Some App"):
+                self.assertRefused(self.call("pkill", "-f", f"{self.marker}-app"), f"{app.pid} ")
+                self.assertRefused(self.call("pkill", "-f", f"{self.marker}$"), f"{child.pid} ")
+        for folder in (f"{home}/Developer/some/build", "/private/tmp/Applications"):
+            with self.subTest(folder), opened(f"{folder}/Some App.app/Contents/MacOS/Some App"):
+                code, sent, _, err = self.call("pkill", "-f", self.marker)
+                self.assertEqual((code, sorted(sent)), (0, sorted([(app.pid, 15), (child.pid, 15)])), err)
+
+    def test_line_separator_in_a_command(self):
+        os.environ["LC_ALL"] = "en_US.UTF-8"  # else ps escapes it
+        self.python("a\u2028b\rc\nd", session="other")
+        p = self.python(self.marker)
+        self.assertEqual(self.call("pkill", "-f", self.marker), (0, [(p.pid, 15)], "", ""))
+
     def test_never_a_claude(self):
-        claude = self.folder / "claude"
-        shutil.copy("/bin/sleep", claude)
-        subprocess.run(["codesign", "--force", "--sign", "-", claude], check=True, capture_output=True)  # shows its environment
-        self.start(self.marker, "60", executable=claude)
-        self.assertRefused(self.call("pkill", "-x", self.marker))
+        for i, name in enumerate(("bin/claude", "claude/versions/2.1.354")):
+            claude = self.folder / name
+            claude.parent.mkdir(parents=True)
+            shutil.copy("/bin/sleep", claude)
+            subprocess.run(["codesign", "--force", "--sign", "-", claude], check=True, capture_output=True)  # shows its environment
+            self.start(f"{self.marker}-{i}", "60", executable=claude)
+            with self.subTest(name):
+                self.assertRefused(self.call("pkill", "-x", f"{self.marker}-{i}"))
 
     def test_never_its_callers(self):
         code = "import subprocess, sys; sys.exit(subprocess.run([sys.argv[1], '-a', '-f', sys.argv[2]]).returncode)"
@@ -163,9 +206,23 @@ class KillGuard(unittest.TestCase):
         self.assertRefused(self.call("killall", name, "-v"), "after the pattern")
         self.assertEqual(self.call("pkill", "-f", "--", f"-{self.marker}")[0], 1)
 
+    def test_the_selection_is_passed_on(self):
+        options = ["-P", "1", "-g", "2", "-t", "ttys001", "-F", "file", "-x", "-v"]
+        real, asked = guard.run, []
+
+        def run(*command):
+            if command[0] != "/usr/bin/pgrep":
+                return real(*command)
+            asked.append(command)
+            return subprocess.CompletedProcess(command, 1, "", "")
+        with mock.patch.object(guard, "run", run):
+            self.assertEqual(self.call("pkill", "-9", *options, "-l", self.marker)[0], 1)
+        self.assertEqual(asked, [("/usr/bin/pgrep", *options, "--", self.marker)])
+
     def test_only_listing_works_on_any(self):
         pid, name = self.hidden(session="other")
         self.assertEqual(self.call("killall", "-s", name), (0, [], f"kill -TERM {pid}\n", ""))
+        self.assertEqual(self.call("killall", "-d", name)[:2], (0, []))
         self.assertEqual(self.call("pkill", "-0", name)[:2], (0, [(pid, 0)]))
 
     def test_usage(self):

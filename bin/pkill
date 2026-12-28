@@ -17,6 +17,7 @@ import sys
 REFUSED = 77  # EX_NOPERM; pkill's own: 0 signalled, 1 no match, 2 usage, 3 error
 SIGNALS = {s.name[3:]: int(s) for s in signal.Signals}
 SHOWN = 10
+INSTALLED = re.compile(rf"(/System|{re.escape(pwd.getpwuid(os.getuid()).pw_dir)})?/Applications/(.+/)?[^/]+\.app/")
 buffer = ctypes.create_string_buffer(1 << 20)  # ARG_MAX
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -53,7 +54,7 @@ def arguments(pid):
 class Processes:
     def __init__(self):
         p = run("/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,ruid=,command=")
-        rows = [line.split(None, 4) for line in p.stdout.splitlines()]
+        rows = [line.split(None, 4) for line in p.stdout.split("\n") if line.strip()]
         self.all = {int(r[0]): (int(r[1]), int(r[2]), int(r[3]), r[4] if len(r) > 4 else "") for r in rows}
         if p.returncode or os.getpid() not in self.all:
             raise Refused("ps doesn't list the processes")
@@ -73,15 +74,21 @@ class Processes:
         return os.path.basename(program) == "claude" or "/claude/versions/" in program or str(pid) == os.environ.get("CLAUDE_PID")
 
     def ours(self, pid):
-        """The nearest in its chain of parents that names a session, or is a Claude, decides."""
+        """The nearest in its chain of parents that names a session, or is a Claude, decides.
+
+        Not below an installed app: `open` hands it the session's environment, and the owner goes on using it."""
+        named = None
         for p in self.chain(pid):
             if self.is_claude(p):
-                return p != pid and p == self.claude
-            for word in arguments(p)[2]:
+                return p != pid and p == self.claude if named is None else named
+            program, _, environment = arguments(p)
+            if self.all[p][0] == 1 and INSTALLED.match(program):
+                return False
+            for word in environment:
                 name, _, value = word.partition("=")
-                if name == "CLAUDE_CODE_SESSION_ID":
-                    return bool(value) and value == self.session
-        return False
+                if name == "CLAUDE_CODE_SESSION_ID" and named is None:
+                    named = bool(value) and value == self.session
+        return bool(named)
 
     def show(self, pids):
         lines = [f"  {pid} {self.all[pid][3][:100]}" for pid in pids[:SHOWN]]
@@ -178,7 +185,8 @@ def main(tool, args):
                 raise Refused("it also matches processes that aren't provably this session's"
                               f"\nnot ours:\n{processes.show(foreign)}\nours:\n{processes.show(ours)}"
                               + (f"\nrunning this command:\n{processes.show(callers)}" if callers else "")
-                              + "\nKeep the process id when you start something (`cmd & pid=$!`) and end it with `kill PID`.")
+                              + "\nKeep the process id when you start something (`cmd & pid=$!`) and end it with `kill PID`."
+                              "\nApple's own programs whose parent has ended can't be attributed.")
     except Usage as e:
         print(f"{tool}: {e}", file=sys.stderr)
         return 2 if tool == "pkill" else 1
