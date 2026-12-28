@@ -27,7 +27,9 @@ OURS, ENDED = "ours", "of an ended session"
 RUNNING, CLAUDE, APP, UNKNOWN = "of another session that runs, or may", "Claude itself", "of an installed app", "of no known session"
 # living Claudes without a session; the last are its built-in tools
 HELPER = re.compile(r"\S*claude (agents|attach|daemon|(--)?bg-(spare|pty-host)|--chrome-native-host)\b|(ugrep|bfs|rg) ")
-INSTALLED = re.compile(rf"(/System|{re.escape(HOME)})?/Applications/(.+/)?[^/]+\.app/")
+# Xcode's command line tools, its Python among them, are no apps; Simulator, in Developer/Applications, is
+XCODE_TOOL = r"(.+/)?Xcode[^/]*\.app/Contents/Developer/(?!Applications/)"
+INSTALLED = re.compile(rf"(/System|{re.escape(HOME)})?/Applications/(?!{XCODE_TOOL})(.+/)?[^/]+\.app/")
 buffer = ctypes.create_string_buffer(1 << 20)  # ARG_MAX
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -95,9 +97,10 @@ class Processes:
                         with open(file) as f:
                             ids.add(json.load(f)["sessionId"])
                         noted.add(int(pid))
-                if os.path.exists(f"{folder}/daemon/roster.json"):  # a session may be here a moment earlier
+                if os.path.exists(f"{folder}/daemon/roster.json"):
+                    # here a moment earlier, and kept while the daemon is down; the next one starts it again or drops it
                     with open(f"{folder}/daemon/roster.json") as f:
-                        ids |= {w["sessionId"] for w in json.load(f)["workers"].values() if w["pid"] in self.all}
+                        ids |= {w["sessionId"] for w in json.load(f)["workers"].values()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
         for pid in self.all.keys() - noted:
@@ -134,7 +137,7 @@ class Processes:
         if not named or not named[0]:
             return UNKNOWN
         if named[0] == self.session:
-            return OURS
+            return OURS if parent in (None, self.claude) else RUNNING
         if parent in (None, self.claude) and self.ended(*named):
             return ENDED
         return RUNNING
