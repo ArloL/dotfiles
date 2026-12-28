@@ -3,6 +3,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import shutil
 import signal
@@ -78,7 +79,7 @@ class KillGuard(unittest.TestCase):
 
     def test_further_patterns_are_checked_too(self):
         ours, foreign = self.python(self.marker), self.python(f"{self.marker}-b", session="other")
-        self.assertRefused(self.call("pkill", "-f", f"{self.marker}$", f"{self.marker}-b"), f"not ours:\n  {foreign.pid} ", f"ours:\n  {ours.pid} ", "kill PID")
+        self.assertRefused(self.call("pkill", "-f", f"{self.marker}$", f"{self.marker}-b"), f"of another session that runs, or may:\n  {foreign.pid} ", f"ours:\n  {ours.pid} ", "kill PID")
 
     def test_ours(self):
         a, b = self.python(self.marker), self.python(self.marker)
@@ -89,6 +90,70 @@ class KillGuard(unittest.TestCase):
     def test_another_session(self):
         p = self.python(self.marker, session=str(uuid.uuid4()))
         self.assertRefused(self.call("pkill", "-f", self.marker), f"{p.pid} ")
+
+    @contextlib.contextmanager
+    def world(self, claudes=(), sessions=(), roster=None):
+        """Only these processes are Claudes, only these sessions are noted."""
+        config = self.folder / "config"
+        shutil.rmtree(config, ignore_errors=True)
+        (config / "sessions").mkdir(parents=True)
+        for pid, session in sessions:
+            (config / f"sessions/{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": session}) if session else "{")
+        if roster:
+            (config / "daemon").mkdir()
+            (config / "daemon/roster.json").write_text(json.dumps({"workers": {"x": {"pid": roster[0], "sessionId": roster[1]}}}))
+        with mock.patch.object(guard, "CONFIGS", {str(config)}), mock.patch.object(guard.Processes, "is_claude", lambda _, pid: pid in claudes):
+            yield
+
+    def gone(self):
+        p = subprocess.Popen(["/usr/bin/true"])
+        p.wait()
+        return str(p.pid)
+
+    def test_leftover_of_an_ended_session(self):
+        old, living = str(uuid.uuid4()), self.python(f"{self.marker}-claude")
+        with mock.patch.dict(os.environ, CLAUDE_PID=self.gone()):
+            left = self.python(f"{self.marker}-left", session=old)
+            child, name = self.hidden(session=old)
+        with mock.patch.dict(os.environ, CLAUDE_PID=str(living.pid)):
+            cleared = self.python(f"{self.marker}-cleared", session=old)
+        unknown = self.python(f"{self.marker}-unknown", session=old)  # doesn't say which Claude
+        pattern, dead = f"{self.marker}-left$", int(self.gone())
+        for sessions in ([], [(living.pid, "new")], [(dead, old)], [(dead, None)]):
+            with self.subTest(sessions), self.world([living.pid] if sessions[:1] == [(living.pid, "new")] else [], sessions):
+                self.assertEqual(self.call("pkill", "-f", pattern)[:2], (0, [(left.pid, 15)]))
+                self.assertEqual(self.call("killall", name)[:2], (0, [(child, 15)]))
+                for p, end in ((cleared, "cleared"), (unknown, "unknown")):
+                    self.assertRefused(self.call("pkill", "-f", f"{self.marker}-{end}$"), f"of another session that runs, or may:\n  {p.pid} ")
+        for case in (
+            {"claudes": [living.pid], "sessions": [(living.pid, old)]},  # runs, or was resumed
+            {"sessions": [(living.pid, old)]},
+            {"roster": (living.pid, old)},
+            {"claudes": [living.pid]},  # started a moment ago, or keeps its notes elsewhere
+            {"sessions": [(living.pid, None)]},  # unreadable
+        ):
+            with self.subTest(case), self.world(**case):
+                self.assertRefused(self.call("pkill", "-f", pattern), f"of another session that runs, or may:\n  {left.pid} ")
+                self.assertRefused(self.call("killall", name), f"{child} ")
+        with self.world([living.pid], [(living.pid, "new")]):  # below a living Claude, whatever it names
+            p = guard.Processes()
+            p.all[left.pid] = (living.pid, *p.all[left.pid][1:])
+            self.assertEqual(p.owner(left.pid), guard.RUNNING)
+        with self.world([living.pid]), mock.patch.object(guard, "HELPER", guard.re.compile("")):
+            self.assertEqual(self.call("pkill", "-f", pattern)[0], 0)
+
+    def test_which_claudes_have_no_session(self):
+        for command in ("claude bg-spare --bg-spare /tmp/x", "claude bg-pty-host --bg-pty-host /tmp/x", "/a/2.1/claude daemon run", "claude agents", "ugrep -r x"):
+            self.assertTrue(guard.HELPER.match(command), command)
+        for command in ("claude", "claude -p agents", "/a/claude --resume x", "claude --name daemon"):
+            self.assertFalse(guard.HELPER.match(command), command)
+
+    def test_the_command_of_28_december_with_the_options_first(self):
+        user = guard.pwd.getpwuid(os.getuid()).pw_name
+        with mock.patch.dict(os.environ, CLAUDE_PID=str(os.getpid())):
+            p = self.python(f"world.ts {self.marker} {user}", session="other")
+        self.assertRefused(self.call("pkill", "-TERM", "-u", user, "-n", "-f", f"world.ts {self.marker}"), f"{p.pid} ")
+        self.assertRefused(self.call("pkill", "-TERM", "-f", user), "of no known session:\n")
 
     def test_our_session_in_the_arguments_only(self):
         self.python(self.marker, f"CLAUDE_CODE_SESSION_ID={self.session}", session="other")
