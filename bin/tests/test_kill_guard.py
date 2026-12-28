@@ -23,7 +23,7 @@ loader = importlib.machinery.SourceFileLoader("kill_guard", str(SCRIPT))
 spec = importlib.util.spec_from_loader("kill_guard", loader)
 guard = importlib.util.module_from_spec(spec)
 loader.exec_module(guard)
-SLEEP = "import time; time.sleep(60)"
+SLEEP = "import time; print(flush=True); time.sleep(60)"
 # starts one of Apple's programs, whose environment is hidden, under the name given
 PARENT = "import subprocess, sys, time; print(subprocess.Popen([sys.argv[1], '60'], executable='/bin/sleep').pid, flush=True); time.sleep(60)"
 
@@ -48,7 +48,9 @@ class KillGuard(unittest.TestCase):
         return p
 
     def python(self, *args, **options):
-        return self.start(sys.executable, "-c", SLEEP, *args, **options)
+        p = self.start(sys.executable, "-c", SLEEP, *args, stdout=subprocess.PIPE, **options)
+        p.stdout.readline()  # a Python may start another in its place, and in between pgrep misses it
+        return p
 
     def hidden(self, session=None):
         """The pid of a /bin/sleep named by the marker, below a process that shows its session."""
@@ -130,6 +132,7 @@ class KillGuard(unittest.TestCase):
             {"claudes": [living.pid], "sessions": [(living.pid, old)]},  # runs, or was resumed
             {"sessions": [(living.pid, old)]},
             {"roster": (living.pid, old)},
+            {"roster": (dead, old)},  # its daemon is down and will start it again
             {"claudes": [living.pid]},  # started a moment ago, or keeps its notes elsewhere
             {"sessions": [(living.pid, None)]},  # unreadable
         ):
@@ -218,6 +221,45 @@ class KillGuard(unittest.TestCase):
             with self.subTest(folder), opened(f"{folder}/Some App.app/Contents/MacOS/Some App"):
                 code, sent, _, err = self.call("pkill", "-f", self.marker)
                 self.assertEqual((code, sorted(sent)), (0, sorted([(app.pid, 15), (child.pid, 15)])), err)
+
+    def test_tools_in_xcode_are_no_apps(self):
+        developer = "Contents/Developer"
+        tools = (
+            f"{developer}/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python",
+            f"{developer}/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest",
+            f"{developer}/Toolchains/XcodeDefault.xctoolchain/usr/libexec/swift/pm/swiftpm-testing-helper",
+            f"{developer}/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-test",
+        )
+        apps = (f"{developer}/Applications/Simulator.app/Contents/MacOS/Simulator", "Contents/MacOS/Xcode", "Contents/Applications/Instruments.app/Contents/MacOS/Instruments")
+        p, real = self.python(self.marker), guard.arguments
+        processes = guard.Processes()
+        processes.all[p.pid] = (1, *processes.all[p.pid][1:])
+        for xcode in ("/Applications/Xcode.app", "/Applications/Xcode-beta.app", f"{guard.HOME}/Applications/old/Xcode_26.1.app"):
+            for path in (*tools, *apps):
+                program = f"{xcode}/{path}"
+                with self.subTest(program), mock.patch.object(guard, "arguments", lambda pid: (program, *real(pid)[1:])):
+                    self.assertEqual(processes.owner(p.pid), guard.OURS if path in tools else guard.APP)
+
+    def test_our_session_below_another_claude(self):
+        """As an MCP server of a nested `claude -p`."""
+        p = self.python(self.marker)
+        processes, other = guard.Processes(), self.python(f"{self.marker}-claude")
+        processes.all[p.pid] = (other.pid, *processes.all[p.pid][1:])
+        processes.all[other.pid] = (1, *processes.all[p.pid][1:])
+        with mock.patch.object(guard.Processes, "is_claude", lambda _, pid: pid == other.pid):
+            self.assertEqual(processes.owner(p.pid), guard.RUNNING)
+            processes.claude = other.pid
+            self.assertEqual(processes.owner(p.pid), guard.OURS)
+
+    def test_no_known_session(self):
+        """Left to launchd, so that a Claude above this test doesn't count."""
+        start = f'"$0" -c "{SLEEP}" "$1" >"$2" 2>&1 & echo $!'
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        pid = int(subprocess.run(["/bin/sh", "-c", start, sys.executable, self.marker, self.folder / "out"], env=env, stdout=subprocess.PIPE).stdout)
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        while not (self.folder / "out").stat().st_size:
+            time.sleep(0.02)
+        self.assertRefused(self.call("pkill", "-f", self.marker), f"of no known session:\n  {pid} ")
 
     def test_line_separator_in_a_command(self):
         os.environ["LC_ALL"] = "en_US.UTF-8"  # else ps escapes it
