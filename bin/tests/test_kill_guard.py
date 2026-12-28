@@ -1,0 +1,221 @@
+"""No test signals through a broad pattern: `send` is replaced, or the pattern is a random marker of a process started here."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+SCRIPT = Path(__file__).resolve().parent.parent / "pkill"
+loader = importlib.machinery.SourceFileLoader("kill_guard", str(SCRIPT))
+spec = importlib.util.spec_from_loader("kill_guard", loader)
+guard = importlib.util.module_from_spec(spec)
+loader.exec_module(guard)
+SLEEP = "import time; time.sleep(60)"
+# starts one of Apple's programs, whose environment is hidden, under the name given
+PARENT = "import subprocess, sys, time; print(subprocess.Popen([sys.argv[1], '60'], executable='/bin/sleep').pid, flush=True); time.sleep(60)"
+
+
+class KillGuard(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.session, self.marker = str(uuid.uuid4()), f"mark-{uuid.uuid4().hex}"
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": self.session, "CLAUDE_PID": ""}
+        for patch in (mock.patch.dict(os.environ, env), mock.patch.object(guard, "send"), mock.patch.object(os, "execv")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def start(self, *args, session=None, executable=None, **options):
+        p = subprocess.Popen(args, executable=executable, env={**os.environ, "CLAUDE_CODE_SESSION_ID": session or self.session}, **options)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stdout and p.stdout.close()))
+        end = time.monotonic() + 10
+        while args[-1] not in guard.arguments(p.pid)[1]:
+            self.assertLess(time.monotonic(), end, "didn't start")
+            time.sleep(0.02)
+        return p
+
+    def python(self, *args, **options):
+        return self.start(sys.executable, "-c", SLEEP, *args, **options)
+
+    def hidden(self, session=None):
+        """The pid of a /bin/sleep named by the marker, below a process that shows its session."""
+        name = f"{self.marker}-child"
+        p = self.start(sys.executable, "-c", PARENT, name, session=session, stdout=subprocess.PIPE)
+        pid = int(p.stdout.readline())
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        while guard.arguments(pid)[1][:1] != [name]:
+            time.sleep(0.02)
+        self.assertFalse(any(guard.arguments(pid)[2]), "its environment shows")
+        return pid, name
+
+    def call(self, tool, *args):
+        """Exit code, what would be signalled, stdout, stderr."""
+        guard.send.reset_mock()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = guard.main(tool, list(args))
+        os.execv.assert_not_called()
+        return code, [c.args for c in guard.send.call_args_list], out.getvalue(), err.getvalue()
+
+    def assertRefused(self, result, *texts):
+        self.assertEqual(result[:2], (77, []), result)
+        for text in ("nothing was signalled", *texts):
+            self.assertIn(text, result[3])
+
+    def test_the_command_of_28_december(self):
+        self.assertRefused(self.call("pkill", "-TERM", "-f", "world.ts", "-u", "aokeeffe", "-n"), "-u comes after the pattern 'world.ts'")
+
+    def test_further_patterns_are_checked_too(self):
+        ours, foreign = self.python(self.marker), self.python(f"{self.marker}-b", session="other")
+        self.assertRefused(self.call("pkill", "-f", f"{self.marker}$", f"{self.marker}-b"), f"not ours:\n  {foreign.pid} ", f"ours:\n  {ours.pid} ", "kill PID")
+
+    def test_ours(self):
+        a, b = self.python(self.marker), self.python(self.marker)
+        code, sent, out, err = self.call("pkill", "-f", self.marker)
+        self.assertEqual((code, sorted(sent), out, err), (0, sorted([(a.pid, 15), (b.pid, 15)]), "", ""))
+        self.assertEqual(self.call("pkill", "-n", "-f", self.marker)[1], [(b.pid, 15)])
+
+    def test_another_session(self):
+        p = self.python(self.marker, session=str(uuid.uuid4()))
+        self.assertRefused(self.call("pkill", "-f", self.marker), f"{p.pid} ")
+
+    def test_our_session_in_the_arguments_only(self):
+        self.python(self.marker, f"CLAUDE_CODE_SESSION_ID={self.session}", session="other")
+        self.assertRefused(self.call("pkill", "-f", self.marker))
+
+    def test_no_session_id(self):
+        self.python(self.marker, session="other")
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        self.assertRefused(self.call("pkill", "-f", self.marker))
+
+    def test_hidden_environment(self):
+        pid, name = self.hidden()
+        self.assertEqual(self.call("pkill", "-x", name)[:2], (0, [(pid, 15)]))
+        self.assertEqual(self.call("killall", name)[:2], (0, [(pid, 15)]))
+
+    def test_hidden_environment_of_another_session(self):
+        _, name = self.hidden(session="other")
+        self.assertRefused(self.call("pkill", "-x", name))
+        self.assertRefused(self.call("killall", name))
+
+    def test_hidden_environment_without_a_parent_that_shows_it(self):
+        self.start(self.marker, "60", executable="/bin/sleep")
+        with mock.patch.object(guard.Processes, "is_claude", return_value=False):  # one may have started this test
+            self.assertRefused(self.call("pkill", "-x", self.marker))
+
+    def test_child_of_the_sessions_claude(self):
+        p = self.start(self.marker, "60", executable="/bin/sleep")
+        with mock.patch.object(guard.Processes, "is_claude", lambda _, pid: pid == os.getpid()):
+            self.assertEqual(self.call("pkill", "-x", self.marker)[:2], (0, [(p.pid, 15)]))
+
+    def test_never_a_claude(self):
+        claude = self.folder / "claude"
+        shutil.copy("/bin/sleep", claude)
+        subprocess.run(["codesign", "--force", "--sign", "-", claude], check=True, capture_output=True)  # shows its environment
+        self.start(self.marker, "60", executable=claude)
+        self.assertRefused(self.call("pkill", "-x", self.marker))
+
+    def test_never_its_callers(self):
+        code = "import subprocess, sys; sys.exit(subprocess.run([sys.argv[1], '-a', '-f', sys.argv[2]]).returncode)"
+        p = subprocess.run([sys.executable, "-c", code, SCRIPT, self.marker], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 77, p)
+        self.assertIn("running this command:", p.stderr)
+
+    def test_no_match(self):
+        self.assertEqual(self.call("pkill", "-f", self.marker), (1, [], "", ""))
+        self.assertEqual(self.call("killall", self.marker), (1, [], "", "No matching processes belonging to you were found\n"))
+        self.assertEqual(self.call("killall", "-q", self.marker), (1, [], "", ""))
+
+    def test_the_patterns_of_breezy(self):
+        path = self.folder / self.marker / "server.js"
+        for number, args, command in (
+            (9, ("-KILL", "-f", f"qemu-system-.* -avd {self.marker}"), ("qemu-system-aarch64-headless", "-avd", self.marker)),
+            (15, ("-f", f"wrangler dev --port {self.marker}"), ("wrangler", "dev", "--port", self.marker)),
+            (9, ("-9", "-f", str(path)), (str(path),)),
+            (15, ("-f", f"idb_companion --udid {self.marker}"), ("idb_companion", "--udid", self.marker)),
+        ):
+            with self.subTest(args):
+                p = self.python(*command)
+                self.assertEqual(self.call("pkill", *args)[:2], (0, [(p.pid, number)]))
+                p.kill()
+                p.wait()
+                self.assertEqual(self.call("pkill", *args)[:2], (1, []))
+
+    def test_signals_and_options(self):
+        pid, name = self.hidden()
+        parent = str(guard.Processes().all[pid][0])
+        for args, number in (("-SIGSTOP",), 17), (("-int",), 2), (("-P", parent), 15), (("-u", str(os.getuid())), 15):
+            self.assertEqual(self.call("pkill", *args, name)[:2], (0, [(pid, number)]), args)
+        self.assertEqual(self.call("pkill", "-1", "-l", name), (0, [(pid, 1)], f"kill -1 {pid}\n", ""))
+        self.assertEqual(self.call("killall", "-v", name, "-HUP"), (0, [(pid, 1)], f"kill -HUP {pid}\n", ""))
+        self.assertEqual(self.call("killall", "-u", str(os.getuid()), "-9", name)[:2], (0, [(pid, 9)]))
+        self.assertRefused(self.call("killall", name, "-v"), "after the pattern")
+        self.assertEqual(self.call("pkill", "-f", "--", f"-{self.marker}")[0], 1)
+
+    def test_only_listing_works_on_any(self):
+        pid, name = self.hidden(session="other")
+        self.assertEqual(self.call("killall", "-s", name), (0, [], f"kill -TERM {pid}\n", ""))
+        self.assertEqual(self.call("pkill", "-0", name)[:2], (0, [(pid, 0)]))
+
+    def test_usage(self):
+        for args in ((), ("-q", "x"), ("-u",), ("-99", self.marker), ("-f", "(")):
+            self.assertEqual(self.call("pkill", *args)[:2], (2, []), args)
+        for args in ((), ("-Q", "x"), ("-u", "nobody-of-this-name")):
+            self.assertEqual(self.call("killall", *args)[:2], (1, []), args)
+
+    def test_a_failing_check_refuses(self):
+        self.python(self.marker)
+        real = guard.run
+        for broken in ("/usr/bin/pgrep", "/bin/ps"):
+            for effect in (subprocess.TimeoutExpired(broken, 10), OSError("gone"), None):
+                def run(*command):
+                    if command[0] != broken:
+                        return real(*command)
+                    if effect:
+                        raise effect
+                    return subprocess.CompletedProcess(command, 3, "", "")
+                with self.subTest((broken, effect)), mock.patch.object(guard, "run", run):
+                    self.assertRefused(self.call("pkill", "-f", self.marker))
+
+    def test_for_real(self):
+        pid = self.python(self.marker)
+        other = self.python(f"{self.marker}-other", session="other")
+        self.assertEqual(subprocess.run([SCRIPT, "-f", self.marker], capture_output=True).returncode, 77)
+        self.assertIsNone(pid.poll())
+        begin = time.monotonic()
+        self.assertEqual(subprocess.run([SCRIPT, "-f", f"{self.marker}$"], capture_output=True).returncode, 0)
+        self.assertLess(time.monotonic() - begin, 5)
+        self.assertEqual(pid.wait(10), -signal.SIGTERM)
+        self.assertIsNone(other.poll())
+
+    def test_outside_a_session_the_real_ones_run(self):
+        # a copy whose /usr/bin is a folder of fakes
+        for tool in ("pkill", "killall"):
+            fake, copy = self.folder / "real" / tool, self.folder / tool
+            fake.parent.mkdir(exist_ok=True)
+            fake.write_text('#!/bin/sh\nprintf "%s|" "${0##*/}" "$@"\nexit 5\n')
+            copy.write_text(SCRIPT.read_text().replace("/usr/bin/", f"{fake.parent}/"))
+            fake.chmod(0o755)
+            copy.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+            p = subprocess.run([copy, "-f", "a b", "-u", ""], env=env, capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout), (5, f"{tool}|-f|a b|-u||"))
+
+    def test_both_names_are_installed(self):
+        self.assertTrue(os.access(SCRIPT, os.X_OK))
+        self.assertIn('"pkill" "pkill:killall"', (SCRIPT.parent.parent / "install-macos.sh").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
