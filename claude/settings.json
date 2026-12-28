@@ -74,6 +74,14 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "line='export PATH=\"$HOME/.dotfiles/claude/bin:$PATH\"'; [ -n \"$CLAUDE_ENV_FILE\" ] && [ -d ~/.dotfiles/claude/bin ] || exit 0; grep --quiet --line-regexp --fixed-strings \"$line\" \"$CLAUDE_ENV_FILE\" 2>/dev/null || echo \"$line\" >> \"$CLAUDE_ENV_FILE\""
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
