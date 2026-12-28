@@ -1,12 +1,15 @@
 #!/bin/sh
-# In a Claude Code session pkill and killall only signal what the session started; elsewhere they are the real ones.
+# In a Claude Code session pkill and killall only signal what it or an ended session started; elsewhere they are the real ones.
 # Shell down to the closing quotes, so that they need no Python outside a session.
 ''':'
 [ -n "$CLAUDECODE" ] || exec "/usr/bin/${0##*/}" "$@"
 exec /usr/bin/python3 -I "$0" "$@"
 '''
 import ctypes
+import functools
 import getopt
+import glob
+import json
 import os
 import pwd
 import re
@@ -17,7 +20,13 @@ import sys
 REFUSED = 77  # EX_NOPERM; pkill's own: 0 signalled, 1 no match, 2 usage, 3 error
 SIGNALS = {s.name[3:]: int(s) for s in signal.Signals}
 SHOWN = 10
-INSTALLED = re.compile(rf"(/System|{re.escape(pwd.getpwuid(os.getuid()).pw_dir)})?/Applications/(.+/)?[^/]+\.app/")
+HOME = pwd.getpwuid(os.getuid()).pw_dir
+CONFIGS = {f"{HOME}/.claude", f"{HOME}/.claude-work", os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/.claude"}
+OURS, ENDED = "ours", "of an ended session"
+RUNNING, CLAUDE, APP, UNKNOWN = "of another session that runs, or may", "Claude itself", "of an installed app", "of no known session"
+# living Claudes without a session; the last are its built-in tools
+HELPER = re.compile(r"\S*claude (agents|attach|daemon|(--)?bg-(spare|pty-host)|--chrome-native-host)\b|(ugrep|bfs|rg) ")
+INSTALLED = re.compile(rf"(/System|{re.escape(HOME)})?/Applications/(.+/)?[^/]+\.app/")
 buffer = ctypes.create_string_buffer(1 << 20)  # ARG_MAX
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -73,26 +82,69 @@ class Processes:
         program = arguments(pid)[0]
         return os.path.basename(program) == "claude" or "/claude/versions/" in program or str(pid) == os.environ.get("CLAUDE_PID")
 
-    def ours(self, pid):
+    @functools.cached_property
+    def running(self):
+        """The ids of the sessions that run, on any account; None if that's unclear, as in a session's first seconds."""
+        ids, noted = set(), set()
+        try:
+            for folder in CONFIGS:
+                for file in glob.glob(f"{glob.escape(folder)}/sessions/*.json"):
+                    pid = os.path.basename(file)[:-5]
+                    if pid.isdigit() and int(pid) in self.all:
+                        with open(file) as f:
+                            ids.add(json.load(f)["sessionId"])
+                        noted.add(int(pid))
+                if os.path.exists(f"{folder}/daemon/roster.json"):  # a session may be here a moment earlier
+                    with open(f"{folder}/daemon/roster.json") as f:
+                        ids |= {w["sessionId"] for w in json.load(f)["workers"].values() if w["pid"] in self.all}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        for pid in self.all.keys() - noted:
+            if self.is_claude(pid) and not HELPER.match(self.all[pid][3]):
+                return None
+        return ids
+
+    def ended(self, session, claude):
+        """After /clear the old id is noted nowhere, so the Claude that started the process must be gone too, or be ours."""
+        if not claude.isdigit() or int(claude) in self.all and int(claude) != self.claude:
+            return False
+        return self.running is not None and session not in self.running
+
+    def owner(self, pid):
         """The nearest in its chain of parents that names a session, or is a Claude, decides.
 
         Not below an installed app: `open` hands it the session's environment, and the owner goes on using it."""
-        named = None
+        named = parent = None
         for p in self.chain(pid):
             if self.is_claude(p):
-                return p != pid and p == self.claude if named is None else named
+                parent = p
+                break
             program, _, environment = arguments(p)
             if self.all[p][0] == 1 and INSTALLED.match(program):
-                return False
-            for word in environment:
-                name, _, value = word.partition("=")
-                if name == "CLAUDE_CODE_SESSION_ID" and named is None:
-                    named = bool(value) and value == self.session
-        return bool(named)
+                return APP
+            if named is None:
+                pairs = dict(word.partition("=")[::2] for word in reversed(environment))
+                if "CLAUDE_CODE_SESSION_ID" in pairs:
+                    named = pairs["CLAUDE_CODE_SESSION_ID"], pairs.get("CLAUDE_PID", "")
+        if parent == pid:
+            return CLAUDE
+        if named is None and parent:
+            return OURS if parent == self.claude else RUNNING
+        if not named or not named[0]:
+            return UNKNOWN
+        if named[0] == self.session:
+            return OURS
+        if parent in (None, self.claude) and self.ended(*named):
+            return ENDED
+        return RUNNING
+
+    def ours(self, pid):
+        """Whether it may be signalled."""
+        return self.owner(pid) in (OURS, ENDED)
 
     def show(self, pids):
         lines = [f"  {pid} {self.all[pid][3][:100]}" for pid in pids[:SHOWN]]
-        return "\n".join(lines + [f"  and {len(pids) - SHOWN} more"] * (len(pids) > SHOWN)) or "  none"
+        return "\n".join(lines + [f"  and {len(pids) - SHOWN} more"] * (len(pids) > SHOWN))
 
 
 def signal_number(text):
@@ -179,12 +231,12 @@ def main(tool, args):
         pids = [pid for pid in pids if pid > 1 and pid in processes.all]
         if sending and number:
             callers = [pid for pid in pids if pid in processes.callers]
-            foreign = [pid for pid in pids if pid not in callers and not processes.ours(pid)]
-            ours = [pid for pid in pids if pid not in callers and pid not in foreign]
-            if foreign or callers:
-                raise Refused("it also matches processes that aren't provably this session's"
-                              f"\nnot ours:\n{processes.show(foreign)}\nours:\n{processes.show(ours)}"
-                              + (f"\nrunning this command:\n{processes.show(callers)}" if callers else "")
+            owners = {}
+            for pid in pids:
+                owners.setdefault("running this command" if pid in callers else processes.owner(pid), []).append(pid)
+            if owners.keys() - {OURS, ENDED}:
+                raise Refused("it also matches processes that aren't provably this or an ended session's"
+                              + "".join(f"\n{owner}:\n{processes.show(some)}" for owner, some in owners.items())
                               + "\nKeep the process id when you start something (`cmd & pid=$!`) and end it with `kill PID`."
                               "\nApple's own programs whose parent has ended can't be attributed.")
     except Usage as e:
