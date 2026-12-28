@@ -34,6 +34,8 @@ Two yeses, or it doesn't start. A closed task that comes back under a new number
 
 Each brief also says: "No call waits longer than 4.5 minutes and no turn ends to wait: after 5 minutes your whole context is paid for again. Start what takes longer in the background and wait for it in slices, whatever the tool's hint says: `for i in {1..26}; do DONE && break; sleep 10; done`, again until it is done. Only one wait per turn: calls sent together run one after another, and their times add up. If it will take over 90 minutes, report and end."
 
+And: "End only what you started, by the process id you kept: `CMD & P=$!`, later `kill $P`. Never `pkill` or `killall`: on macOS options after the pattern are patterns too, and `pkill -f X -u NAME` ends everything with the person's name in its command line, their apps and other sessions among it."
+
 **Where and how many** depends on the machine and the project. Decide it at the start of a direction, write it with its reason into `direction.md`, and look again when either changes:
 - **What the machine has:** cores, memory, free now (macOS: `sysctl hw.ncpu hw.memsize`, `memory_pressure -Q`; Linux: `nproc`, `free`), whether the person is working on it.
 - **What one job of this project takes:** run the first worker alone and note the load and the memory while its build and tests run. Start with half of what would fit, but at least one.
