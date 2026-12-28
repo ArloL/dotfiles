@@ -1,0 +1,206 @@
+#!/bin/sh
+# In a Claude Code session pkill and killall only signal what the session started; elsewhere they are the real ones.
+# Shell down to the closing quotes, so that they need no Python outside a session.
+''':'
+[ -n "$CLAUDECODE" ] || exec "/usr/bin/${0##*/}" "$@"
+exec /usr/bin/python3 -I "$0" "$@"
+'''
+import ctypes
+import getopt
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+
+REFUSED = 77  # EX_NOPERM; pkill's own: 0 signalled, 1 no match, 2 usage, 3 error
+SIGNALS = {s.name[3:]: int(s) for s in signal.Signals}
+SHOWN = 10
+buffer = ctypes.create_string_buffer(1 << 20)  # ARG_MAX
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class Refused(Exception):
+    pass
+
+
+class Usage(Exception):
+    pass
+
+
+def run(*command):
+    # stdin stays: -F may read it
+    return subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace", timeout=10)
+
+
+def send(pid, number):
+    os.kill(pid, number)
+
+
+def arguments(pid):
+    """Program, arguments and environment. The environment is empty for Apple's programs, all is for other users'."""
+    size = ctypes.c_size_t(len(buffer))
+    if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, buffer, ctypes.byref(size), None, 0) or size.value < 4:  # KERN_PROCARGS2
+        return "", [], []
+    data = ctypes.string_at(buffer, size.value)
+    program, _, rest = data[4:].partition(b"\0")
+    words = [os.fsdecode(w) for w in rest.lstrip(b"\0").split(b"\0")]
+    count = int.from_bytes(data[:4], sys.byteorder)
+    return os.fsdecode(program), words[:count], words[count:]
+
+
+class Processes:
+    def __init__(self):
+        p = run("/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,ruid=,command=")
+        rows = [line.split(None, 4) for line in p.stdout.splitlines()]
+        self.all = {int(r[0]): (int(r[1]), int(r[2]), int(r[3]), r[4] if len(r) > 4 else "") for r in rows}
+        if p.returncode or os.getpid() not in self.all:
+            raise Refused("ps doesn't list the processes")
+        self.session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        self.callers = list(self.chain(os.getpid()))
+        self.claude = next((pid for pid in self.callers if self.is_claude(pid)), None)
+
+    def chain(self, pid):
+        seen = set()
+        while pid > 1 and pid in self.all and pid not in seen:
+            yield pid
+            seen.add(pid)
+            pid = self.all[pid][0]
+
+    def is_claude(self, pid):
+        program = arguments(pid)[0]
+        return os.path.basename(program) == "claude" or "/claude/versions/" in program or str(pid) == os.environ.get("CLAUDE_PID")
+
+    def ours(self, pid):
+        """The nearest in its chain of parents that names a session, or is a Claude, decides."""
+        for p in self.chain(pid):
+            if self.is_claude(p):
+                return p != pid and p == self.claude
+            for word in arguments(p)[2]:
+                name, _, value = word.partition("=")
+                if name == "CLAUDE_CODE_SESSION_ID":
+                    return bool(value) and value == self.session
+        return False
+
+    def show(self, pids):
+        lines = [f"  {pid} {self.all[pid][3][:100]}" for pid in pids[:SHOWN]]
+        return "\n".join(lines + [f"  and {len(pids) - SHOWN} more"] * (len(pids) > SHOWN)) or "  none"
+
+
+def signal_number(text):
+    if re.fullmatch("[0-9]+", text):
+        return int(text)
+    name = text.upper()
+    return SIGNALS.get(name[3:] if name.startswith("SIG") else name)
+
+
+def split(args, options):
+    """getopt, but options after the first pattern are refused: the real tools take them as further patterns."""
+    try:
+        found, names = getopt.getopt(args, options)
+    except getopt.GetoptError as e:
+        raise Usage(str(e))
+    ended = "--" in args[:len(args) - len(names)]
+    late = [n for n in names if n.startswith("-")]
+    if late and not ended:
+        raise Refused(f"{late[0]} comes after the pattern {names[0]!r}, where it and all that follows are further patterns; options go first")
+    return found, names
+
+
+def find_pkill(args):
+    number = signal.SIGTERM
+    if args and args[0].startswith("-") and signal_number(args[0][1:]) is not None:
+        number, args = signal_number(args[0][1:]), args[1:]
+    found, names = split(args, "F:G:ILP:U:afg:ilnot:u:vx")
+    flags = [o for o, _ in found]
+    if "-I" in flags:
+        raise Refused("-I asks, and nobody is there to answer")
+    selection = [word for o, value in found if o != "-l" for word in ((o, value) if o[1] in "FGPUgtu" else (o,))]
+    p = run("/usr/bin/pgrep", *selection, "--", *names)
+    if p.returncode == 2:
+        raise Usage("see pgrep's message")
+    if p.returncode not in (0, 1):
+        raise Refused(f"pgrep failed with {p.returncode}")
+    return number, [int(pid) for pid in p.stdout.split()], Processes(), "-l" in flags, True
+
+
+def find_killall(args):
+    number, rest = signal.SIGTERM, []
+    for i, arg in enumerate(args):  # the signal may be anywhere
+        if arg == "--":
+            rest += args[i:]
+            break
+        if arg.startswith("-") and signal_number(arg[1:]) is not None:
+            number = signal_number(arg[1:])
+        else:
+            rest.append(arg)
+    found, names = split(rest, "c:deImqst:u:vz")
+    given = dict(found)
+    for o in ("-I", "-m", "-t"):
+        if o in given:
+            raise Refused(f"{o} isn't supported in a session; pkill takes a regular expression, and -t")
+    if not names and not {"-c", "-u"} & given.keys():
+        raise Usage("nothing says which processes")
+    uid = os.getuid()
+    if "-u" in given:
+        try:
+            uid = int(given["-u"]) if given["-u"].isdigit() else pwd.getpwnam(given["-u"]).pw_uid
+        except KeyError:
+            raise Usage(f"user {given['-u']} does not exist")
+    processes, pids = Processes(), []
+    for pid, (_, effective, real, _) in processes.all.items():
+        words = arguments(pid)[1]
+        name = words[0].rpartition("/")[2] if words else None
+        if name is None or pid == os.getpid() or uid != (effective if "-e" in given else real):
+            continue
+        if ("-c" not in given or name[:16] == given["-c"][:16]) and (not names or name in names):
+            pids.append(pid)
+    if not pids and "-q" not in given:
+        print("No matching processes belonging to you were found", file=sys.stderr)
+    dry = "-s" in given or "-d" in given
+    return number, pids, processes, dry or "-v" in given, not dry
+
+
+def main(tool, args):
+    try:
+        if tool == "killall" and args in (["-l"], ["-help"]):
+            os.execv("/usr/bin/killall", ["killall", *args])
+        number, pids, processes, verbose, sending = {"pkill": find_pkill, "killall": find_killall}[tool](args)
+        if number and number not in SIGNALS.values():
+            raise Usage(f"unknown signal {number}")
+        pids = [pid for pid in pids if pid > 1 and pid in processes.all]
+        if sending and number:
+            callers = [pid for pid in pids if pid in processes.callers]
+            foreign = [pid for pid in pids if pid not in callers and not processes.ours(pid)]
+            ours = [pid for pid in pids if pid not in callers and pid not in foreign]
+            if foreign or callers:
+                raise Refused("it also matches processes that aren't provably this session's"
+                              f"\nnot ours:\n{processes.show(foreign)}\nours:\n{processes.show(ours)}"
+                              + (f"\nrunning this command:\n{processes.show(callers)}" if callers else "")
+                              + "\nKeep the process id when you start something (`cmd & pid=$!`) and end it with `kill PID`.")
+    except Usage as e:
+        print(f"{tool}: {e}", file=sys.stderr)
+        return 2 if tool == "pkill" else 1
+    except Exception as e:
+        reason = e if isinstance(e, Refused) else f"the check failed: {type(e).__name__}: {e}"
+        print(f"{tool}: refused, nothing was signalled: {reason}", file=sys.stderr)
+        return REFUSED
+    done, failed = 0, 0
+    for pid in pids:
+        if verbose:
+            print(f"kill -{number if tool == 'pkill' else signal.Signals(number).name[3:] if number else 0} {pid}")
+        try:
+            if sending:
+                send(pid, number)
+            done += 1
+        except ProcessLookupError:
+            pass
+        except OSError as e:
+            failed += 1
+            print(f"{tool}: signalling pid {pid}: {e.strerror}", file=sys.stderr)
+    return 0 if done and not (failed and tool == "killall") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(os.path.basename(sys.argv[0]), sys.argv[1:]))
