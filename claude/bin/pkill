@@ -1,5 +1,6 @@
 #!/bin/sh
 # In a Claude Code session pkill and killall only signal what it or an ended session started; elsewhere they are the real ones.
+# Only Claude's shells have this folder in their PATH, by a SessionStart hook in claude/settings.json.
 # Shell down to the closing quotes, so that they need no Python outside a session.
 ''':'
 [ -n "$CLAUDECODE" ] || exec "/usr/bin/${0##*/}" "$@"

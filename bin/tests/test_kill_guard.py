@@ -17,7 +17,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
-SCRIPT = Path(__file__).resolve().parent.parent / "pkill"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "claude/bin/pkill"
 loader = importlib.machinery.SourceFileLoader("kill_guard", str(SCRIPT))
 spec = importlib.util.spec_from_loader("kill_guard", loader)
 guard = importlib.util.module_from_spec(spec)
@@ -334,9 +335,35 @@ class KillGuard(unittest.TestCase):
             p = subprocess.run([copy, "-f", "a b", "-u", ""], env=env, capture_output=True, text=True)
             self.assertEqual((p.returncode, p.stdout), (5, f"{tool}|-f|a b|-u||"))
 
-    def test_both_names_are_installed(self):
+    def test_the_hook_puts_both_first_in_the_path(self):
+        settings = json.loads((ROOT / "claude/settings.json").read_text())
+        command, = (h["command"] for entry in settings["hooks"]["SessionStart"] for h in entry["hooks"] if "claude/bin" in h["command"])
+        file, home = self.folder / "env file.sh", self.folder / "home"
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+        def hook(**more):
+            p = subprocess.run(["/bin/sh", "-c", command], env={**env, **more}, capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+        home.mkdir()
+        hook(CLAUDE_ENV_FILE=str(file))
+        self.assertFalse(file.exists(), "without the folder")
+        (home / ".dotfiles").symlink_to(ROOT)
+        hook()
+        hook(CLAUDE_ENV_FILE="")
+        file.write_text("export OTHER=1\n")
+        hook(CLAUDE_ENV_FILE=str(file))
+        hook(CLAUDE_ENV_FILE=str(file))
+        self.assertEqual(file.read_text(), 'export OTHER=1\nexport PATH="$HOME/.dotfiles/claude/bin:$PATH"\n')
+        look = '. "$0"; command -v pkill killall; echo "$PATH"'
+        p = subprocess.run(["/bin/zsh", "-f", "-c", look, file], env=env, capture_output=True, text=True)
+        folder = f"{home}/.dotfiles/claude/bin"
+        self.assertEqual(p.stdout.splitlines(), [f"{folder}/pkill", f"{folder}/killall", f"{folder}:/usr/bin:/bin"])
+
+    def test_not_in_the_owners_bin(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
-        self.assertIn('"pkill" "pkill:killall"', (SCRIPT.parent.parent / "install-macos.sh").read_text())
+        self.assertEqual(os.readlink(SCRIPT.parent / "killall"), "pkill")
+        self.assertNotRegex((ROOT / "install-macos.sh").read_text(), "pkill|killall")
 
 
 if __name__ == "__main__":
