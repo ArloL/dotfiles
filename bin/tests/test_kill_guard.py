@@ -52,6 +52,16 @@ class KillGuard(unittest.TestCase):
         p.stdout.readline()  # a Python may start another in its place, and in between pgrep misses it
         return p
 
+    def orphan(self, name):
+        """A /bin/sleep of this name, without its parent and without a session."""
+        code = "import subprocess, sys; print(subprocess.Popen([sys.argv[1], '60'], executable='/bin/sleep', stdout=subprocess.DEVNULL).pid)"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        pid = int(subprocess.run([sys.executable, "-c", code, name], env=env, stdout=subprocess.PIPE, check=True).stdout)
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        while guard.arguments(pid)[1][:1] != [name]:
+            time.sleep(0.02)
+        return pid, name
+
     def hidden(self, session=None):
         """The pid of a /bin/sleep named by the marker, below a process that shows its session."""
         name = f"{self.marker}-child"
@@ -157,6 +167,8 @@ class KillGuard(unittest.TestCase):
         with mock.patch.dict(os.environ, CLAUDE_PID=str(os.getpid())):
             p = self.python(f"world.ts {self.marker} {user}", session="other")
         self.assertRefused(self.call("pkill", "-TERM", "-u", user, "-n", "-f", f"world.ts {self.marker}"), f"{p.pid} ")
+        pid, name = self.orphan(f"{self.marker} {user}")
+        self.assertRefused(self.call("pkill", "-TERM", "-f", name), f"of no known session:\n  {pid} ")
         self.assertRefused(self.call("pkill", "-TERM", "-f", user), "of no known session:\n")
 
     def test_our_session_in_the_arguments_only(self):
