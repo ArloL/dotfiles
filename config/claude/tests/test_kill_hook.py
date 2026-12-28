@@ -132,9 +132,10 @@ class Ownership(unittest.TestCase):
         return p.pid
 
     def orphan(self):
-        """A /bin/sleep, whose environment is hidden, without its parent."""
+        """A /bin/sleep without its parent and without a session, as only some Macs hide its environment."""
         code = "import subprocess; print(subprocess.Popen(['/bin/sleep', '60'], stdout=subprocess.DEVNULL).pid)"
-        pid = int(subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE, check=True).stdout)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        pid = int(subprocess.run([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, check=True).stdout)
         self.addCleanup(lambda: self.alive(pid) and os.kill(pid, signal.SIGKILL))
         return pid
 
