@@ -97,6 +97,16 @@ class KillGuard(unittest.TestCase):
         self.assertFalse(any(guard.arguments(pid)[2]), "its environment shows")
         return pid, name
 
+    def renamed(self, name, program):
+        """A process called `name` that runs a copy of a system program. Linux's sleep may refuse to run under another name."""
+        shutil.copy("/bin/bash" if guard.LINUX else "/bin/sleep", program)
+        if guard.LINUX:
+            p = self.start(name, "-c", "read -r", executable=program, stdin=subprocess.PIPE)
+            self.addCleanup(p.stdin.close)
+            return p
+        subprocess.run(["codesign", "--force", "--sign", "-", program], check=True, capture_output=True)  # shows its environment
+        return self.start(name, "60", executable=program)
+
     def call(self, tool, *args):
         """Exit code, what would be signalled, stdout, stderr."""
         guard.send.reset_mock()
@@ -309,10 +319,7 @@ class KillGuard(unittest.TestCase):
         for i, name in enumerate(("bin/claude", "claude/versions/2.1.354")):
             claude = self.folder / name
             claude.parent.mkdir(parents=True)
-            shutil.copy("/bin/sleep", claude)
-            if not guard.LINUX:
-                subprocess.run(["codesign", "--force", "--sign", "-", claude], check=True, capture_output=True)  # shows its environment
-            self.start(f"{self.marker}-{i}", "60", executable=claude)
+            self.renamed(f"{self.marker}-{i}", claude)
             with self.subTest(name):
                 self.assertRefused(self.call("pkill", *named(f"{self.marker}-{i}")))
 
@@ -363,8 +370,7 @@ class KillGuard(unittest.TestCase):
     @linux
     def test_linux_a_program_deleted_by_an_update(self):
         claude = self.folder / "claude"
-        shutil.copy("/bin/sleep", claude)
-        p = self.start(self.marker, "60", executable=claude)
+        p = self.renamed(self.marker, claude)
         claude.unlink()
         self.assertEqual(guard.arguments(p.pid)[0], str(claude))
 
