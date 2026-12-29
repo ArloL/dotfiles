@@ -26,6 +26,8 @@ either clones ~/Code/trove
 neither folder ~/Code/closed
 may-read owner github.com/acme-corp from ~/Code/own
 something else
+private-only folder ~/Code/letters
+private-only owner github.com/just-me
 """
 
 
@@ -73,6 +75,14 @@ class Case(unittest.TestCase):
                     self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work claude", self.judge(folder, private) or "let through")
                 self.assertIsNone(self.judge(folder, self.work))
 
+    def private_only(self, *folders):
+        """Refused on work, with the command for private, and runs on private."""
+        for folder in folders:
+            with self.subTest(folder=folder):
+                self.assertRegex(self.judge(folder, self.work) or "let through", r"is private only\. .*private: cd \S+ && claude$")
+                for private in None, self.home / ".claude":
+                    self.assertIsNone(self.judge(folder, private))
+
     def open(self, *folders, **more):
         for folder in folders:
             for account in None, self.work:
@@ -86,6 +96,16 @@ class Opened(Case):
 
     def test_work_only_owner(self):
         self.work_only(self.far, self.folder("Code/far/src"))
+
+    def test_private_only(self):
+        letters, mine = self.repo("Code/letters"), self.repo("Code/mine", "git@github.com:Just-Me/x.git")
+        self.private_only(letters, self.folder("Code/letters/2026"), mine, self.worktree(mine, "trees/mine"))
+        self.open(self.folder("Code/letters-too"), self.repo("Code/other", "https://github.com/just-me-too/x"))
+
+    def test_on_both_lists(self):
+        self.list.write_text("work-only folder ~/Code/acme\nprivate-only folder ~/Code/acme/app\n")
+        self.assertIn("work only", self.judge(self.app))
+        self.assertIn("private only", self.judge(self.app, self.work))
 
     def test_the_command_goes_to_the_opened_folder(self):
         self.assertIn("cd ~/Code/far/src && CLAUDE", self.judge(self.folder("Code/far/src")))
@@ -140,6 +160,7 @@ class Elsewhere(Case):
 
     def test_another_configuration_is_not_private(self):
         self.assertIsNone(self.judge(self.app, self.home / "trial"))
+        self.assertIsNone(self.judge(self.repo("Code/letters"), self.home / "trial"))
 
 
 class Hook(Case):
@@ -180,6 +201,8 @@ class Hook(Case):
         self.assertIn("cd ~/Code/acme/app && CLAUDE_CONFIG_DIR=~/.claude-work claude", answer["reason"])
         self.assertEqual(self.run_hook(self.app, CLAUDE_CONFIG_DIR=str(self.work)), (0, "", ""))
         self.assertEqual(self.run_hook(self.own), (0, "", ""))
+        code, out, _ = self.run_hook(self.folder("Code/letters"), CLAUDE_CONFIG_DIR=str(self.work))
+        self.assertEqual((code, json.loads(out)["decision"]), (0, "block"))
 
     def test_list_missing(self):
         self.list.unlink()
