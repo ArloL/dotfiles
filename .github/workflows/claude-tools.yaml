@@ -23,13 +23,8 @@ on:
 permissions: {}
 
 jobs:
-  test:
-    strategy:
-      matrix:
-        os:
-        - ubuntu-latest
-        - macos-latest
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -38,23 +33,20 @@ jobs:
       with:
         persist-credentials: false
     - run: python3 -m unittest discover -s config/claude/tests
-  tools:
+  macos:
     runs-on: macos-latest
     timeout-minutes: 15
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        tests:
-        - bin/tests
-        - claude/skills/orchestrating/scripts
-        - claude/skills/cloud-sessions/scripts
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    # macOS's own Python, as the tools run on it
-    - run: /usr/bin/python3 -m unittest discover -s "$TESTS"
-      env:
-        TESTS: ${{ matrix.tests }}
+    # one job for all, as macOS runners are scarce; macOS's own Python, as the tools run on it
+    - run: /usr/bin/python3 -m unittest discover -s config/claude/tests
+    - run: /usr/bin/python3 -m unittest discover -s claude/skills/orchestrating/scripts
+      if: ${{ !cancelled() }}
+    - run: /usr/bin/python3 -m unittest discover -s claude/skills/cloud-sessions/scripts
+      if: ${{ !cancelled() }}
+    - run: /usr/bin/python3 -m unittest discover -s bin/tests
+      if: ${{ !cancelled() }}
