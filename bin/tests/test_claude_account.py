@@ -452,6 +452,30 @@ class Status(Case):
         self.assertEqual(sorted(names), ["firm-workstream", "moved-workstream", "own-workstream"])
 
 
+class PrivateOnly(Case):
+    """Work has more left, but may not take it."""
+    def setUp(self):
+        super().setUp()
+        self.list.write_text(LIST + "private-only folder ~/mine\n")
+        self.reading("private", 50, 90)
+        self.reading("work", 0, 0)
+
+    def test_goes_to_private(self):
+        self.assertEqual(self.pick(self.mine)[1]["account"], "private")
+        self.assertEqual(self.pick(self.firm)[1]["account"], "work")
+
+    def test_never_starts_on_work(self):
+        code, out, err = self.run_it("start", self.mine, "--name", "own-01", "--account", "work", "--", "go on")
+        self.assertEqual(code, 2)
+        self.assertIn("private only", out + err)
+        self.assertFalse(Path(f"{self.claude}.log").exists())
+
+    def test_waits_for_private(self):
+        self.reading("private", 100, 90, ago=0)
+        code, answer = self.pick(self.mine)
+        self.assertEqual((code, answer["wait_for"]), (75, "private"))
+
+
 class Start(Case):
     def setUp(self):
         super().setUp()

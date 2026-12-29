@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """Which Claude account a session for a folder runs on, and how much of both is left.
 
-A work-only folder (see account_guard.py) goes to work, every other to either account: with at least 20 % of the five
-hours and more than 5 % of the week left, the one with most week left per hour to its reset; else the one with most of its
+A work-only folder (see account_guard.py) goes to work, a private-only one to private, every other to either account: with
+at least 20 % of the five hours and more than 5 % of the week left, the one with most week left per hour to its reset; else the one with most of its
 five hours left, until 99 % of a window are used. Exit codes: 0 done, 75 wait for a reset, 2 refused, not known or error,
 3 started, but the session has not shown up: it may be running."""
 import argparse
@@ -156,26 +156,26 @@ def environment(account):
     return {} if account == "private" else {"CLAUDE_CONFIG_DIR": config_dir(account)}
 
 
-def work_only_list():
-    """The guard's work-only folders and owners, none if the list can't be read."""
+def only_lists():
+    """By account, the guard's folders and owners that may not run on it: for private the work-only ones. None if the list can't be read."""
     path = guard.list_path(HOME)
     try:
-        return guard.read_list(path, HOME)
+        return {account: guard.read_list(path, HOME, kind) for account, kind in guard.REFUSED.items()}
     except (OSError, ValueError) as e:
         if os.path.isdir(config_dir("work")):
-            print(f"claude-account: the list {path} can't be read ({type(e).__name__}): no folder counts as work only", file=sys.stderr)
-        return [], []
+            print(f"claude-account: the list {path} can't be read ({type(e).__name__}): no folder counts as work only or private only", file=sys.stderr)
+        return {account: ([], []) for account in guard.REFUSED}
 
 
 def refusal(account, folder, listed):
     """Why a session of this account can't be in this folder."""
     if not os.path.isdir(config_dir(account)):
         return f"this machine has no account {account}: {config_dir(account)} is missing."
-    return guard.refusal(folder, listed, HOME) if account == "private" else None
+    return guard.refusal(folder, listed[account], HOME, account)
 
 
 def choose(folder, wanted=None):
-    accounts, listed = {}, work_only_list()
+    accounts, listed = {}, only_lists()
     for name in ACCOUNTS:
         refused = refusal(name, folder, listed)
         accounts[name] = {"allowed": not refused, "refused": refused, "usage": usage(name)}
@@ -383,7 +383,7 @@ def hidden(account, session, listed):
 
 def sessions():
     veiled, found = caller() == "private" and os.path.isdir(config_dir("work")), []
-    listed = work_only_list() if veiled else None
+    listed = only_lists()["private"] if veiled else None
     for account in ACCOUNTS:
         for s in sorted(running(account), key=lambda s: str(s.get("name"))):
             found.append({"account": account, "name": "work session"} if veiled and hidden(account, s, listed) else
