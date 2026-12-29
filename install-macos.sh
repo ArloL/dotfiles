@@ -176,6 +176,27 @@ setupClaude() {
         "${HOME}/.local/bin/cclogged"
 }
 
+setupAlbert() {
+    local scriptPath
+    scriptPath=$( cd "$( dirname "$0" )" && pwd )
+
+    local preferencesDir="${HOME}/Library/Preferences/albert"
+    local themesParentDir="${HOME}/Library/Application Support/albert/widgetsboxmodel"
+
+    # backup directory
+    local backupDir="${HOME}/dotfiles_backup/albert"
+
+    # the files/folders to symlink
+    local albertConfig=("config")
+    local albertThemes=("themes")
+
+    mkdir -p "${preferencesDir}" "${themesParentDir}"
+
+    # setup symlinks for albert
+    createSymlinks "${scriptPath}/config/albert" "${preferencesDir}" "${backupDir}" 0 albertConfig[@]
+    createSymlinks "${scriptPath}/config/albert" "${themesParentDir}" "${backupDir}" 0 albertThemes[@]
+}
+
 setupServices() {
     local scriptPath
     scriptPath=$( cd "$( dirname "$0" )" && pwd )
@@ -212,6 +233,7 @@ setupVSCode
 setupSdkman
 setupEclipse
 setupClaude
+setupAlbert
 setupServices
 setupMusicIcon
 setupHandoff
