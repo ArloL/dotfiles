@@ -32,7 +32,7 @@ Two yeses, or it doesn't start. A closed task that comes back under a new number
 ## Workers
 **The brief** starts with the line `Job: NAME | build, mend, review, look or probe | PR or issue | trial it is part of, or none`, so that cost and result can be compared later. It has one job: the goal in a sentence, how it knows it is done, what to read, what to leave alone, the limit (150 model calls or one compaction, 15 minutes of testing), and that "this can't be done, because …" is a good result. No session link in it: workers copy it into their commits. The report starts with at most ten lines: verdict, findings, what is open, where the evidence is. Read on only if the verdict surprises.
 
-Each brief also says: "**A wait is the only call of its turn:** calls sent together run one after another, and their times add up. No call waits longer than 170 seconds and no turn ends to wait: after 180 seconds a worker's call is moved to the background, whatever its timeout, and after 5 minutes your whole context is paid for again. Start what takes longer in the background and wait for it in slices, whatever the tool's hint says: `for i in {1..17}; do DONE && break; sleep 10; done`, again until it is done. If it will take over 90 minutes, report and end."
+Each brief also says: "**A wait is the only call of its turn:** calls sent together run one after another, and their times add up. No call waits longer than 170 seconds and no turn ends to wait: after 180 seconds a worker's call is moved to the background, whatever its timeout, and after 5 minutes your whole context is paid for again. Start what takes longer in the background and wait for it in slices with `timeout: 180000`, as the default is 120 seconds, whatever the tool's hint says: `for i in {1..17}; do DONE && break; sleep 10; done`, again until it is done. If it will take over 90 minutes, report and end."
 
 And: "End only what you started, by the process id you kept: `CMD & P=$!`, later `kill $P`. Never `pkill` or `killall`: on macOS options after the pattern are patterns too, and `pkill -f X -u NAME` ends everything with the person's name in its command line, their apps and other sessions among it."
 
@@ -55,7 +55,7 @@ Where the machine is strong, fill it first: a worker here can be asked again and
 **Finished** means each finding has a line in the log: fixed, filed, or dropped and why. So has the job: `Done: NAME | merged as PR N, or dropped | repair rounds`; and any fault found after a merge: `Fault from PR N: …`.
 
 ## Watch, and step in
-Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --inbox ~/Developer/orchestrators/NAME/inbox.md --wait --usage 95` in the background at all times. When it wakes you, act and start it again.
+Run `python3 -I <this skill>/scripts/workers.py --session "$CLAUDE_CODE_SESSION_ID" --repo OWNER/NAME --inbox ~/Developer/orchestrators/NAME/inbox.md --wait --usage 95` in the background at all times. When it wakes you, act and start it again. Usage wakes it once at 95 % and once at 99 % of each window.
 
 To write to a direction on the other account, append one line to its `inbox.md`: `echo "NAME-NN, TIME: text" >> …`; elsewhere `SendMessage`. `inbox.md*` stands in the direction's `.gitignore`.
 
