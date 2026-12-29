@@ -33,6 +33,8 @@ jobs:
       with:
         persist-credentials: false
     - run: python3 -m unittest discover -s config/claude/tests
+    - run: python3 -m unittest discover -s bin/tests -p test_pkill.py
+      if: ${{ !cancelled() }}
   macos:
     runs-on: macos-latest
     timeout-minutes: 15
