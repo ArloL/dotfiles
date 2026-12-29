@@ -45,9 +45,15 @@ class KillGuard(unittest.TestCase):
                 yield p
                 if p == os.getpid():
                     return
-        patch = mock.patch.object(guard.Processes, "chain", chain)
-        patch.start()
-        self.addCleanup(patch.stop)
+        real_arguments = guard.arguments
+
+        def arguments(pid):
+            """Without the environment of Apple's programs, which not every Mac hides: GitHub's runners show it."""
+            program, words, environment = real_arguments(pid)
+            return program, words, [] if program.startswith("/bin/") else environment
+        for patch in mock.patch.object(guard.Processes, "chain", chain), mock.patch.object(guard, "arguments", arguments):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def start(self, *args, session=None, executable=None, **options):
         p = subprocess.Popen(args, executable=executable, env={**os.environ, "CLAUDE_CODE_SESSION_ID": session or self.session}, **options)
