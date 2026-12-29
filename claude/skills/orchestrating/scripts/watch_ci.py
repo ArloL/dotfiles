@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Watch all workflows and checks of one commit, given as a commit, a PR (its head now) or a run (its commit). Ends at the first failed or cancelled job that is not --known, once all are green, when the PR's head moves on, when no run starts, at a rate limit, on failing polls or at the deadline. The first word says which, and what to do follows; only GREEN exits 0. Run it in the background."""
+"""Watch all workflows, checks and statuses of one commit, given as a commit, a PR (its head now) or a run (its commit). Ends at the first failed or cancelled job that is not --known, once all are green, when the PR's head moves on, when no run starts, at a rate limit, on failing polls or at the deadline. The first word says which, and what to do follows; only GREEN exits 0. Run it in the background."""
 import argparse
 import json
 import re
@@ -14,7 +14,7 @@ GOOD = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 LOST, AFTER = "never got a runner", "perhaps only because of that"  # what a red job may be besides a failure of its own
 # Two nested connections, no third (steps, annotations): that costs 100 points of the hour's 5,000 instead of 1.
 QUERY = """query($owner: String!, $name: String!, $sha: GitObjectID!) { repository(owner: $owner, name: $name) { %s
-  object(oid: $sha) { ... on Commit { checkSuites(first: 50) { pageInfo { hasNextPage } nodes { status conclusion
+  object(oid: $sha) { ... on Commit { status { contexts { context state description targetUrl } } checkSuites(first: 50) { pageInfo { hasNextPage } nodes { status conclusion
     workflowRun { databaseId workflow { name } }
     checkRuns(first: 100, filterBy: {checkType: LATEST}) { pageInfo { hasNextPage }
       nodes { id databaseId name status conclusion detailsUrl } } } } } } } }"""
@@ -79,13 +79,25 @@ class Watch:
         pages += [s["checkRuns"] for s in pages[0]["nodes"]]
         if any(p["pageInfo"]["hasNextPage"] for p in pages):
             raise ValueError("more than 50 workflows or 100 jobs in one, not all seen")
-        return self.judge(pages[0]["nodes"])
+        return self.judge(pages[0]["nodes"] + self.statuses(found["object"].get("status")))
+
+    def statuses(self, status):
+        """Commit statuses, the older kind of check, as a suite of their own."""
+        jobs = []
+        for c in (status or {}).get("contexts") or []:
+            name, ident = c["context"], f"status {c['context']}"
+            # some stay pending for ever: --known passes over those too
+            pending = c["state"] in ("PENDING", "EXPECTED") and name not in self.known
+            jobs.append({"id": None, "databaseId": ident, "name": name, "status": "IN_PROGRESS" if pending else "COMPLETED",
+                         "conclusion": None if pending else c["state"], "detailsUrl": c["targetUrl"]})
+            self.facts[ident] = {"kind": None, "cause": c["description"] or "", "steps": False, "failed": False}
+        return [{"status": "QUEUED", "conclusion": None, "workflowRun": None, "name": "commit status", "checkRuns": {"nodes": jobs}}] if jobs else []
 
     def judge(self, suites):
         self.runs, self.going, self.passed, self.spared, bad, odd, count, seen = [], [], [], {}, [], {}, 0, set()
         for s in suites:
             run, jobs = s["workflowRun"], s["checkRuns"]["nodes"]
-            ident, name = (run["databaseId"], run["workflow"]["name"]) if run else (None, "another app")
+            ident, name = (run["databaseId"], run["workflow"]["name"]) if run else (None, s.get("name", "another app"))
             where = f"{name}, run {ident}" if run else name
             ended = s["status"] == "COMPLETED" and s["conclusion"]
             for j in jobs:

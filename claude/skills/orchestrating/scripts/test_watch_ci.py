@@ -502,5 +502,35 @@ class NoRunner(Case):
         self.assertIn("cannot be rerun", out)
 
 
+
+class Statuses(Case):
+    """Commit statuses, which are no check runs."""
+    def frame(self, state):
+        found = frame(suite(job("linux")))
+        found["data"]["repository"]["object"]["status"] = {"contexts": [
+            {"context": "ci/old", "state": state, "description": "2 tests failed", "targetUrl": "https://old.example/1"}]}
+        return found
+
+    def ends(self, *states, args=()):
+        return self.watch(*map(self.frame, states), args=("--commit", SHA, *args))
+
+    def test_red(self):
+        for state in "FAILURE", "ERROR":
+            said = self.ends(state)
+            self.assertTrue(said.startswith("RED: ci/old (commit status)"), said)
+            self.assertIn("2 tests failed", said)
+            self.assertIn("https://old.example/1", said)
+
+    def test_pending_is_waited_for(self):
+        self.assertTrue(self.ends("PENDING", "PENDING", "PENDING", "SUCCESS").startswith("GREEN: 2 jobs"))
+        self.assertGreaterEqual(self.took, 180)
+        self.assertTrue(self.ends("PENDING").startswith("TIME IS UP"))
+
+    def test_known(self):
+        for state in "FAILURE", "PENDING":
+            said = self.ends(state, args=("--known", "ci/old"))
+            self.assertTrue(said.startswith("KNOWN RED"), said)
+
+
 if __name__ == "__main__":
     unittest.main()
