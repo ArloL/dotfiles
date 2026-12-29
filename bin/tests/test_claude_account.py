@@ -663,9 +663,9 @@ class Relay(Case):
         self.git("init", "--quiet")
         self.commit("now.md is up to date")
         self.old = self.session("own-07", "idle")
-        self.events, self.told, self.slept = [], [], 0
+        self.events, self.told, self.awake, self.slept = [], [], [], 0
         for name, value in {"sleep": self.pass_time, "ticks": lambda: self.time - self.slept, "detach": lambda log: 0,
-                            "notify": self.told.append}.items():
+                            "notify": self.told.append, "stay_awake": lambda: self.awake.append(self.calls())}.items():
             patch = mock.patch.object(account, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -735,6 +735,11 @@ class Relay(Case):
         self.assertTrue(120 <= began[0] - T0 - 2 * HOUR < 200, began)
         self.assertEqual(len(self.told), 1)
         self.assertIn("own-08 has taken over", self.told[0])
+
+    def test_the_mac_is_kept_awake_before_the_old_session_ends(self):
+        self.takes_over()
+        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.awake, [[]])
 
     def test_the_prompt_arrives_as_given(self):
         self.takes_over()
@@ -1023,6 +1028,18 @@ sys.exit(a.main())
         self.assertEqual(told.read_text() if told.exists() else log, "own-08 has taken over from own-07")
         self.assertEqual(len(self.calls()), 2)
         self.assertIn("work: own-08", log)
+
+
+class Awake(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_for_as_long_as_the_process_lives(self):
+        with mock.patch.object(account.subprocess, "Popen", side_effect=subprocess.Popen) as started:
+            account.stay_awake()
+        command = started.call_args[0][0]
+        self.assertEqual(command, ["/usr/bin/caffeinate", "-i", "-s", "-w", str(os.getpid())])
+        found = subprocess.run(["pgrep", "-f", " ".join(command)], capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(found), 1)
+        os.kill(int(found[0]), 15)
 
 
 class Detach(Case):

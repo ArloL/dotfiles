@@ -438,6 +438,7 @@ def relay(a):
             print(f"to call it off: kill {pid}")
             return 0
         try:
+            stay_awake()
             say(f"{old['name']} on {account} ends, {a.name} at {iso(at)}, pid {os.getpid()}")
             end(account, old, a.name, direction, base, at)
             succeed(a, old["name"], direction, base, at)
@@ -603,6 +604,13 @@ def detach(log):
     for source, target in (nothing, 0), (log.fileno(), 1), (log.fileno(), 2):
         os.dup2(source, target)
     return 0
+
+
+def stay_awake():
+    """Keep the Mac from sleeping through the start for as long as this process lives; the old session's caffeinate ends with it."""
+    with contextlib.suppress(OSError):
+        subprocess.Popen(["/usr/bin/caffeinate", "-i", "-s", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def say(text):
