@@ -8,6 +8,7 @@ sleep 33
 
 cd ~/.dotfiles
 git pull --rebase
+git submodule update --init
 git push origin main
 
 # Homebrew

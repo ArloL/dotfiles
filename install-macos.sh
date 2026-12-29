@@ -196,14 +196,13 @@ setupAlbert() {
     createSymlinks "${scriptPath}/config/albert" "${preferencesDir}" "${backupDir}" 0 albertConfig[@]
     createSymlinks "${scriptPath}/config/albert" "${themesParentDir}" "${backupDir}" 0 albertThemes[@]
 
-    # the plugin is a repository of its own: link it if it is cloned
+    # the plugins are submodules
     local pluginsDir="${HOME}/Library/Application Support/albert/python/plugins"
-    local albertPlugins=("albert-apple-notes:apple_notes")
+    local albertPlugins=("apple_notes")
 
-    if [ -d "${HOME}/Developer/albert-apple-notes" ]; then
-        mkdir -p "${pluginsDir}"
-        createSymlinks "${HOME}/Developer" "${pluginsDir}" "${backupDir}" 0 albertPlugins[@]
-    fi
+    git -C "${scriptPath}" submodule update --init
+    mkdir -p "${pluginsDir}"
+    createSymlinks "${scriptPath}/config/albert/plugins" "${pluginsDir}" "${backupDir}" 0 albertPlugins[@]
 }
 
 setupServices() {

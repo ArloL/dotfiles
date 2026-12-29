@@ -1,0 +1,4 @@
+[submodule "apple_notes"]
+	path = config/albert/plugins/apple_notes
+	url = https://github.com/ArloL/albert-apple-notes.git
+	branch = main

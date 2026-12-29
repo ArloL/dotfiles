@@ -7,6 +7,10 @@
         "config:recommended",
         "customManagers:githubActionsVersions",
     ],
+    // off by default
+    "git-submodules": {
+        "enabled": true,
+    },
     "labels": [
         "dependencies",
     ],
@@ -20,6 +24,20 @@
                 "/^arlol\\//i",
             ],
             "minimumReleaseAge": "0 days",
+            "schedule": [
+                "at any time",
+            ],
+            "automerge": true,
+        },
+        {
+            "matchManagers": [
+                "git-submodules",
+            ],
+            "matchPackageNames": [
+                "/^https:\\/\\/github\\.com\\/arlol\\//i",
+            ],
+            // git-refs has no release timestamps: any age would hold the update forever
+            "minimumReleaseAge": null,
             "schedule": [
                 "at any time",
             ],
