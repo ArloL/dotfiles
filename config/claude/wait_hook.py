@@ -17,10 +17,12 @@ CALL = 180  # Claude Code moves a subagent's call to the background after this
 DEFAULT_TIMEOUT = 120  # of a Bash call; a longer one says that the command is long
 CHUNK = 1 << 20
 
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2[ \t]*$", re.DOTALL | re.MULTILINE)
+# A command can be long: no pattern may run to the end, or over the same blanks, again from each place it is tried at.
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+WORD_LINE = re.compile(r"^[^\S\n]*(\w+)[ \t]*$", re.MULTILINE)
 TOKEN = re.compile(
-    r"\bfor\s+\w+\s+in\s+(?P<words>[^;\n]*)|\bfor\s*\(\((?P<count>[^)]*)\)\)|\b(?P<forever>while|until)\b|(?:^|(?<=[;&\n)]))\s*(?:(?P<do>do)|(?P<done>done))\b"
-    r"|\bsleep\s+(?P<sleep>\d*\.?\d+)(?P<unit>[smhd]?)\b")
+    r"\bfor\s+\w+\s+in\s+(?P<words>[^;\n]*)|\bfor\s*\(\((?P<count>(?:(?!\bfor\b)[^)])*)\)\)|\b(?P<forever>while|until)\b|(?:^|(?<=[;&\n)]))\s?(?:(?P<do>do)|(?P<done>done))\b"
+    r"|\bsleep\s+(?P<sleep>(?:\d*\.)?\d+)(?P<unit>[smhd]?)\b")
 UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -35,10 +37,32 @@ def rounds(match):
     return abs(int(span[2]) - int(span[1] or 1)) + 1 if span else max(1, len(match["words"].split()))
 
 
+def without_heredocs(command):
+    ends = {}  # by word, the first one last
+    for line in reversed(list(WORD_LINE.finditer(command))):
+        ends.setdefault(line[1], []).append(line)
+    parts, done, body = [], 0, -1
+    for match in HEREDOC.finditer(command):
+        if body < match.end():
+            body = command.find("\n", match.end())
+            if body < 0:
+                break
+        if match.start() < done:
+            continue
+        lines = ends.get(match[2], [])
+        while lines and lines[-1].start() <= body:
+            lines.pop()
+        if lines:
+            parts.append(command[done:match.start()] + command[match.end():body + 1])
+            done = lines[-1].end()
+    return "".join(parts) + command[done:]
+
+
 def slept(command):
     """The seconds a command's `sleep`s add up to at most."""
     total, factors, head = 0, [1], 1
-    for match in TOKEN.finditer(HEREDOC.sub(r"\3\n", command)):
+    command = re.sub(r"\s+", lambda blanks: "\n" if "\n" in blanks[0] else " ", without_heredocs(command))
+    for match in TOKEN.finditer(command):
         if match["do"]:
             factors.append(factors[-1] * head)
             head = 1

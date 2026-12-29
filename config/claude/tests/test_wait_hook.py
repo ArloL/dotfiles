@@ -57,9 +57,11 @@ class Length(unittest.TestCase):
         self.longest(20, "cat > x.sh <<E && sleep 20\nsleep 100\nE")
 
     def test_a_long_command_is_quick(self):
-        begin = time.monotonic()
-        hook.slept("for i in {1..3}; do sleep 1; done <<E\n" * 5000)
-        self.assertLess(time.monotonic() - begin, 5)
+        for command in "for i in {1..3}; do sleep 1; done <<E\n" * 5000, "\n" * 20000, "for ((" * 20000:
+            with self.subTest(command[:20]):
+                begin = time.monotonic()
+                hook.slept(command)
+                self.assertLess(time.monotonic() - begin, 1)
 
 
 class Transcript(unittest.TestCase):
