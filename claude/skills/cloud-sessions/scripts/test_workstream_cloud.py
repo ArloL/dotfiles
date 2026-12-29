@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import cloud
+import workstream_cloud
 
 BRANCH = "claude/report-x"
 
@@ -64,10 +64,10 @@ class Case(unittest.TestCase):
     def call(self, *args, events=()):
         """The exit code and what was printed."""
         out = io.StringIO()
-        argv = ["cloud.py", args[0], "--repo", str(self.repo), "--brief", str(self.brief), *args[1:]]
-        with mock.patch.object(cloud, "time", Clock(events)) as self.clock, mock.patch.object(sys, "argv", argv), \
+        argv = ["workstream_cloud.py", args[0], "--repo", str(self.repo), "--brief", str(self.brief), *args[1:]]
+        with mock.patch.object(workstream_cloud, "time", Clock(events)) as self.clock, mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as end:
-            cloud.main()
+            workstream_cloud.main()
         return end.exception.code, out.getvalue()
 
     def wait(self, *args, **more):

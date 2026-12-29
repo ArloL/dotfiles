@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().with_name("workers.py")
+SCRIPT = Path(__file__).resolve().with_name("workstream_watch.py")
 NOW = datetime.now(timezone.utc)
 
 
@@ -56,7 +56,7 @@ class Case(unittest.TestCase):
         path.chmod(0o755)
 
     def run_script(self, *args, account=None):
-        # never the real `lease`, nor its state
+        # never the real `resource-lease`, nor its state
         env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"}
         for name in ("CLAUDE_CONFIG_DIR", "LEASE_STATE", "LEASE_CONFIG"):
             env.pop(name, None)
@@ -127,8 +127,8 @@ class Moves(Case):
         return self.run_script("--session", "s")
 
     def test_another_direction_does_not_count(self):
-        self.log("s.jsonl", [named("a-01"), entry("user", "Use the skill orchestrating. New direction: a.")])
-        self.log("b1.jsonl", [named("b-01"), entry("user", "Use the skill orchestrating. New direction: b.", 90),
+        self.log("s.jsonl", [named("a-01"), entry("user", "Use the skill orchestrating. New workstream: a.")])
+        self.log("b1.jsonl", [named("b-01"), entry("user", "Use the skill orchestrating. New workstream: b.", 90),
                               use("Skill", skill="orchestrating"), *reruns(50, 40)])
         self.log("b2.jsonl", [named("b-02"), takes_over("b-01", 30), *reruns(20, 10)])
         self.assertNotIn("times:", self.moves())
@@ -148,7 +148,7 @@ class Moves(Case):
             with self.subTest(name=name):
                 self.log("old.jsonl", [name, entry("user", "Read the draft.", 90), *reruns(80, 70)])
                 self.log("s.jsonl", [named("new-01"), entry(
-                    "user", 'Use the skill orchestrating. You take over cycle 01 of the direction "x; y" from the session '
+                    "user", 'Use the skill orchestrating. You take over cycle 01 of the workstream "x; y" from the session '
                             'named "old-45".', 60, origin={"kind": "human"}), *reruns(50)])
                 self.assertIn("3 times: gh run rerun", self.moves())
 
@@ -232,7 +232,7 @@ def lease(resource="screen", left=1200, session="s", **more):
 
 class Leases(Case):
     def fake(self, body):
-        self.program("lease", body)
+        self.program("resource-lease", body)
 
     def state(self, *leases, requests=(), queue=()):
         self.fake(f"print({json.dumps({'leases': leases, 'requests': requests, 'queue': queue})!r})")
@@ -332,7 +332,7 @@ class Leases(Case):
                 mock.patch.object(workers.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 30)):
             [(line, key)] = workers.leases("s")
             self.assertIn("! claude-account pick failed", workers.next_account())
-        self.assertIn("! lease status failed", line)
+        self.assertIn("! resource-lease status failed", line)
         self.assertIsNone(key)
 
 
@@ -540,8 +540,8 @@ class Inbox(Case):
 class SkillLine(Case):
     """The skill's line for a step with a lease, stopped by a signal to the whole process group, as TaskStop does."""
     def test_a_stopped_step_releases(self):
-        line = re.search(r"`(lease take .*; STEP\))`", (SCRIPT.parent.parent / "SKILL.md").read_text())[1]
-        self.program("lease", f"import sys; print(sys.argv[1], file=open({str(self.home / 'calls')!r}, 'a'))")
+        line = re.search(r"`(resource-lease take .*; STEP\))`", (SCRIPT.parent.parent / "SKILL.md").read_text())[1]
+        self.program("resource-lease", f"import sys; print(sys.argv[1], file=open({str(self.home / 'calls')!r}, 'a'))")
         for shell in filter(shutil.which, ("zsh", "bash")):
             for sent in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 with self.subTest(shell=shell, sent=sent.name):

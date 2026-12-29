@@ -16,9 +16,9 @@ import uuid
 from unittest import mock
 
 sys.dont_write_bytecode = True
-SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "kill_hook.py"
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "kill_guard.py"
 SETTINGS = SCRIPT.parents[2] / "claude/settings.json"
-spec = importlib.util.spec_from_file_location("kill_hook", SCRIPT)
+spec = importlib.util.spec_from_file_location("kill_guard", SCRIPT)
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 SLEEP = "import time; time.sleep(60)"
@@ -115,7 +115,7 @@ class Ownership(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.folder)
         self.session = str(uuid.uuid4())
         # the other session's Claude is this test
-        for patch in (mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID="wrong", CLAUDE_PID=str(os.getpid())), mock.patch.object(hook, "FOLDER", str(self.folder / "state/kill-hook"))):
+        for patch in (mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID="wrong", CLAUDE_PID=str(os.getpid())), mock.patch.object(hook, "FOLDER", str(self.folder / "state/kill-guard"))):
             patch.start()
             self.addCleanup(patch.stop)
         self.guard = hook.load_guard()
@@ -332,7 +332,7 @@ class Hook(unittest.TestCase):
         (self.home / ".config").mkdir()
         (self.home / ".config/claude").symlink_to(SCRIPT.parent)
         [entry] = json.loads(SETTINGS.read_text())["hooks"]["PreToolUse"]
-        [self.hook] = [h for h in entry["hooks"] if "kill_hook.py" in h["command"]]
+        [self.hook] = [h for h in entry["hooks"] if "kill_guard.py" in h["command"]]
         self.assertEqual((entry["matcher"], self.hook["if"]), ("Bash", "Bash(*kill*)"))
 
     def run_hook(self, command, **env):
@@ -355,7 +355,7 @@ class Hook(unittest.TestCase):
         """Claude Code takes exit code 2 as a refusal."""
         (self.home / ".config/claude").unlink()
         (self.home / ".config/claude").mkdir()
-        (self.home / ".config/claude/kill_hook.py").write_text("raise SystemExit(2)")
+        (self.home / ".config/claude/kill_guard.py").write_text("raise SystemExit(2)")
         text = json.dumps({"tool_input": {"command": "kill 1"}})
         p = subprocess.run(["/bin/sh", "-c", self.hook["command"]], input=text, env={**os.environ, "HOME": str(self.home)}, capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)

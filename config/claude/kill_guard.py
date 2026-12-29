@@ -14,7 +14,7 @@ import re
 import sys
 import time
 
-FOLDER = os.path.expanduser("~/.local/state/kill-hook")
+FOLDER = os.path.expanduser("~/.local/state/kill-guard")
 KEPT = 86400
 LONGEST = 200_000  # parsing takes quadratic time
 SAY_PKILL = "use `pkill`, options before the pattern (`pkill -f PATTERN`, `pkill -P PID`): it checks whose the processes are. Or keep the pid at the start (`cmd & pid=$!`)"
@@ -419,9 +419,9 @@ def main():
         refused = judge(json.load(sys.stdin))
         answer = refused and {"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": f"kill-hook: refused, nothing of this command was run: {refused}."}}
+            "permissionDecisionReason": f"kill-guard: refused, nothing of this command was run: {refused}."}}
     except Exception as error:
-        answer = {"systemMessage": f"kill-hook: it broke ({type(error).__name__}: {error}), so this command was not checked."}
+        answer = {"systemMessage": f"kill-guard: it broke ({type(error).__name__}: {error}), so this command was not checked."}
     if answer:
         print(json.dumps(answer))
 

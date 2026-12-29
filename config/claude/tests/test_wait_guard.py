@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 from unittest import mock
 
 sys.dont_write_bytecode = True
-SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "wait_hook.py"
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "wait_guard.py"
 SETTINGS = SCRIPT.parents[2] / "claude/settings.json"
-spec = importlib.util.spec_from_file_location("wait_hook", SCRIPT)
+spec = importlib.util.spec_from_file_location("wait_guard", SCRIPT)
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 WAIT = "for i in {1..16}; do grep -q '^done' run.out && break; sleep 10; done; tail -5 run.out"
@@ -165,7 +165,7 @@ class Hook(Transcript):
         (self.home / ".config").mkdir()
         (self.home / ".config/claude").symlink_to(SCRIPT.parent)
         [entry] = json.loads(SETTINGS.read_text())["hooks"]["PreToolUse"]
-        [self.hook] = [h for h in entry["hooks"] if "wait_hook.py" in h["command"]]
+        [self.hook] = [h for h in entry["hooks"] if "wait_guard.py" in h["command"]]
         self.assertEqual(entry["matcher"], "Bash")
         self.assertNotIn("if", self.hook)
 
@@ -186,7 +186,7 @@ class Hook(Transcript):
         """The script would fail here."""
         (self.home / ".config/claude").unlink()
         (self.home / ".config/claude").mkdir()
-        (self.home / ".config/claude/wait_hook.py").write_text("raise SystemExit(2)")
+        (self.home / ".config/claude/wait_guard.py").write_text("raise SystemExit(2)")
         self.run_hook({"tool_input": {"command": WAIT, "timeout": 170_000}})
         self.run_hook({"agent_id": "a", "tool_input": {"command": "ls"}})
         self.run_hook(self.event("c2"), code=1)  # Claude Code takes 2 as a refusal

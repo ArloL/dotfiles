@@ -5,7 +5,7 @@ description: Use when handing a job on a GitHub repository to a Claude Code clou
 
 # Cloud sessions
 
-`scripts/cloud.py` starts a cloud session from a brief in a file and ends when its report is there, so a background run of it wakes you, a subagent too.
+`scripts/workstream_cloud.py` starts a cloud session from a brief in a file and ends when its report is there, so a background run of it wakes you, a subagent too.
 
 Use one for work that needs only Linux and what is on GitHub: web code, sync, fuzzing, reviews. It can't do a job that needs macOS, Xcode, the Simulator, a display, a device, local files or logins, or commits that aren't pushed. Cloud sessions draw on the same usage limits.
 
@@ -14,7 +14,7 @@ Use one for work that needs only Linux and what is on GitHub: web code, sync, fu
 Write the brief to a file, with the job only: the script adds how to report. Nobody can answer a question while it runs, so put in it what to do when in doubt. Then, with Bash and `run_in_background: true`:
 
 ```bash
-python3 -I ~/.claude/skills/cloud-sessions/scripts/cloud.py run \
+python3 -I ~/.claude/skills/cloud-sessions/scripts/workstream_cloud.py run \
   --repo ~/path/to/checkout --brief /path/to/job.md --deadline 60
 ```
 
@@ -29,7 +29,7 @@ When the run ends, read its output once. It holds the report's first 25 lines, w
 | `OVERRUN` | past `--deadline`, 90 minutes unless given; the session goes on |
 | `POLLS FAIL` | git failed three times in a row; the session goes on |
 
-After the last three, or when the session that started the job is gone, `cloud.py wait` with the `--branch` from the first line of output goes on waiting. `claude -p "…" --cloud <session id>` sends the session a message; its answer appears only on the web page, so ask for it in the report.
+After the last three, or when the session that started the job is gone, `workstream_cloud.py wait` with the `--branch` from the first line of output goes on waiting. `claude -p "…" --cloud <session id>` sends the session a message; its answer appears only on the web page, so ask for it in the report.
 
 The report travels on a branch `claude/report-…`, which anyone can read while it exists if the repository is public. The script saves it beside the brief as `<brief>.report.md` and deletes the branch, unless the branch holds more than the report. Code the session wrote stays on its own branch.
 
@@ -39,7 +39,7 @@ An archived environment is replaced by the default one (docs, read 2026-12-22). 
 
 Tokens in the caller's context, 2026-12-22:
 
-| | RemoteTrigger | `cloud.py` |
+| | RemoteTrigger | `workstream_cloud.py` |
 |---|---|---|
 | Before the first job | 8,100 for the skill `schedule`, 14,700 for `list` | this page |
 | Start, brief included | 6,300 to 10,000 | 800, the brief stays in its file |

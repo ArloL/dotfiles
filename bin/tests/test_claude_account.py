@@ -127,7 +127,7 @@ class Pick(Case):
         self.assertEqual(self.pick(self.mine)[1]["account"], "work")
 
     def test_a_used_up_week_is_no_room(self):
-        self.reading("private", 0, 95, d7_in=HOUR)  # 5 an hour, but a direction hands over at 95 %
+        self.reading("private", 0, 95, d7_in=HOUR)  # 5 an hour, but a workstream hands over at 95 %
         self.reading("work", 0, 90, d7_in=100 * HOUR)
         self.assertEqual(self.pick(self.mine)[1]["account"], "work")
 
@@ -382,11 +382,11 @@ class Status(Case):
     def setUp(self):
         super().setUp()
         self.reading("private", 30, 40)
-        self.session("private", "own-direction", self.mine)
-        self.session("work", "firm-direction", self.firm)
-        self.session("work", "moved-direction", self.mine)
+        self.session("private", "own-workstream", self.mine)
+        self.session("work", "firm-workstream", self.firm)
+        self.session("work", "moved-workstream", self.mine)
 
-    INSIDE = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "id-own-direction"}
+    INSIDE = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "id-own-workstream"}
 
     def test_usage_of_both_and_its_age(self):
         code, out, _ = self.run_it("status")
@@ -398,7 +398,7 @@ class Status(Case):
 
     def test_the_owner_sees_all(self):
         out = self.run_it("status")[1]
-        for text in "own-direction", "firm-direction", "moved-direction", "~/firm/app", "~/mine":
+        for text in "own-workstream", "firm-workstream", "moved-workstream", "~/firm/app", "~/mine":
             self.assertIn(text, out)
 
     def test_a_session_on_private_sees_no_more_than_work_session(self):
@@ -406,41 +406,41 @@ class Status(Case):
             for env in self.INSIDE, {"CLAUDE_CODE_SESSION_ID": "x"}, {"CLAUDECODE": "1"}, {**self.INSIDE, "CLAUDE_CONFIG_DIR": "/some/other"}:
                 out = self.run_it(*args, **env)[1]
                 self.assertIn("work session", out)
-                self.assertIn("own-direction", out)
-                self.assertIn("moved-direction", out)
+                self.assertIn("own-workstream", out)
+                self.assertIn("moved-workstream", out)
                 self.assertNotIn("firm", out)
 
     def test_a_work_only_session_that_went_elsewhere_stays_hidden(self):
         moved = {"cwd": str(self.mine)}
         log = str(self.config["work"] / "projects" / re.sub("[^A-Za-z0-9]", "-", str(self.firm)) / "x.jsonl")
         for state in {"cwd": str(self.firm)}, {**moved, "originCwd": str(self.firm)}, {**moved, "linkScanPath": log}:
-            self.job("work", "moved-direction", **state)
+            self.job("work", "moved-workstream", **state)
             self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1], state)
 
     def test_what_cannot_be_told_is_hidden(self):
-        job = self.job("work", "moved-direction", cwd=str(self.mine))
+        job = self.job("work", "moved-workstream", cwd=str(self.mine))
         self.assertIn("moved", self.run_it("status", **self.INSIDE)[1])
         job.write_text('{"cwd": "')
         self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1])
         job.unlink()
         self.assertNotIn("moved", self.run_it("status", **self.INSIDE)[1])
-        self.session("private", "strayed-direction", self.firm)
-        self.session("private", "placeless-direction", "")
+        self.session("private", "strayed-workstream", self.firm)
+        self.session("private", "placeless-workstream", "")
         out = self.run_it("status", **self.INSIDE)[1]
         self.assertNotIn("strayed", out)
         self.assertNotIn("placeless", out)
 
     def test_what_no_line_names_shows_and_so_does_all_without_a_list(self):
-        self.session("work", "odd-direction", self.stranger)
+        self.session("work", "odd-workstream", self.stranger)
         out = self.run_it("status", **self.INSIDE)[1]
-        self.assertIn("odd-direction", out)
+        self.assertIn("odd-workstream", out)
         self.assertNotIn("firm", out)
         self.list.unlink()
-        self.assertIn("firm-direction", self.run_it("status", **self.INSIDE)[1])
+        self.assertIn("firm-workstream", self.run_it("status", **self.INSIDE)[1])
 
     def test_a_session_on_work_sees_the_names(self):
         out = self.run_it("status", CLAUDECODE="1", CLAUDE_CONFIG_DIR=str(self.config["work"]))[1]
-        self.assertIn("firm-direction", out)
+        self.assertIn("firm-workstream", out)
 
     def test_only_running_background_sessions(self):
         self.session("private", "in-a-terminal", self.mine, kind="interactive")
@@ -449,7 +449,7 @@ class Status(Case):
         ended.kill()
         ended.wait()
         names = [s["name"] for s in json.loads(self.run_it("status", "--json")[1])["sessions"]]
-        self.assertEqual(sorted(names), ["firm-direction", "moved-direction", "own-direction"])
+        self.assertEqual(sorted(names), ["firm-workstream", "moved-workstream", "own-workstream"])
 
 
 class Start(Case):
@@ -632,7 +632,7 @@ class Start(Case):
             self.run_it("start", self.mine, "--name", "x", "--model=--bare", "--", "x")
 
 
-RELAY_STAND_IN = """#!/bin/sh
+HANDOVER_STAND_IN = """#!/bin/sh
 here="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 echo "$1 $2 $3 ${CLAUDE_CONFIG_DIR##*/}" >> "$0.calls"
 if [ "$1" = stop ]; then
@@ -650,16 +650,16 @@ echo "backgrounded"
 """
 
 
-class Relay(Case):
+class Handover(Case):
     """own-07 on work ends itself, own-08 comes after the reset; made-up time, real commits and processes."""
     def setUp(self):
         super().setUp()
-        self.claude.write_text(RELAY_STAND_IN)
+        self.claude.write_text(HANDOVER_STAND_IN)
         self.addCleanup(self.end_started)
         self.reading("private", 97, 40, h5_in=3 * HOUR)
         self.reading("work", 96, 40, h5_in=2 * HOUR)
-        self.direction = self.home / "directions/own"
-        self.direction.mkdir(parents=True)
+        self.workstream = self.home / "workstreams/own"
+        self.workstream.mkdir(parents=True)
         self.git("init", "--quiet")
         self.commit("now.md is up to date")
         self.old = self.session("own-07", "idle")
@@ -692,7 +692,7 @@ class Relay(Case):
         self.events.append((condition, action))
 
     def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.direction), "-c", "user.name=x", "-c", "user.email=x@example.org", *args],
+        return subprocess.run(["git", "-C", str(self.workstream), "-c", "user.name=x", "-c", "user.email=x@example.org", *args],
                               check=True, capture_output=True, text=True).stdout
 
     def commit(self, text):
@@ -719,16 +719,16 @@ class Relay(Case):
     def takes_over(self, after=1):
         self.when(lambda: len(self.calls("--bg")) >= after, lambda: self.commit("own-08 has taken over"))
 
-    def relay(self, *args, prompt="go on", name="own-08", **env):
+    def handover(self, *args, prompt="go on", name="own-08", **env):
         env = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "id-own-07", "CLAUDE_CONFIG_DIR": str(self.config["work"]), **env}
-        code, out, err = self.run_it("relay", self.mine, "--name", name, "--direction", self.direction, *args, "--", prompt, **env)
+        code, out, err = self.run_it("handover", self.mine, "--name", name, "--workstream", self.workstream, *args, "--", prompt, **env)
         return code, out + err
 
     def test_it_stops_itself_and_the_successor_comes_two_minutes_after_the_first_reset(self):
         began = []
         self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
         self.takes_over()
-        code, out = self.relay()
+        code, out = self.handover()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls(), ["stop job-own-07  .claude-work", "--bg --name own-08 .claude-work"])
         self.assertIsNotNone(self.old.poll())
@@ -738,13 +738,19 @@ class Relay(Case):
 
     def test_the_mac_is_kept_awake_before_the_old_session_ends(self):
         self.takes_over()
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertEqual(self.awake, [[]])
+
+    def test_its_old_name(self):
+        self.takes_over()
+        code, out, err = self.run_it("relay", self.mine, "--name", "own-08", "--direction", self.workstream, "--", "go on", CLAUDECODE="1",
+                                     CLAUDE_CODE_SESSION_ID="id-own-07", CLAUDE_CONFIG_DIR=str(self.config["work"]))
+        self.assertEqual(code, 0, out + err)
 
     def test_the_prompt_arrives_as_given(self):
         self.takes_over()
         prompt = """from "own-07"; it's $HOME `x` \\ %s\n--grep="a b" | head -1 *"""
-        self.assertEqual(self.relay(prompt=prompt)[0], 0)
+        self.assertEqual(self.handover(prompt=prompt)[0], 0)
         self.assertEqual(Path(f"{self.claude}.prompt").read_text(), prompt)
 
     def test_a_given_time(self):
@@ -752,20 +758,20 @@ class Relay(Case):
         self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
         self.takes_over()
         at = T0 // 60 * 60 + 5 * HOUR
-        self.assertEqual(self.relay("--at", time.strftime("%Y-%m-%d %H:%M", time.localtime(at)))[0], 0)
+        self.assertEqual(self.handover("--at", time.strftime("%Y-%m-%d %H:%M", time.localtime(at)))[0], 0)
         self.assertTrue(0 <= began[0] - at < 60, began)
 
     def test_a_time_of_day_is_the_next_one(self):
         day = time.localtime(T0 - HOUR)
         self.assertEqual(account.moment(time.strftime("%H:%M", day)), T0 // 60 * 60 + 23 * HOUR)
         for text in "soon", "25:00", "2020-01-01 10:00":
-            code, out = self.relay("--at", text)
+            code, out = self.handover("--at", text)
             self.assertEqual((code, self.calls()), (2, []), out)
 
     def test_a_mac_that_slept_past_the_time(self):
         self.when(lambda: self.calls("stop"), lambda: self.mac_sleeps(9))
         self.takes_over()
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertEqual(len(self.calls("--bg")), 1)
 
     def test_a_mac_that_sleeps_while_the_successor_begins(self):
@@ -774,27 +780,27 @@ class Relay(Case):
             self.when(lambda: self.time > woke + 60, lambda: self.commit("own-08 has taken over"))
             woke = self.time
         self.when(lambda: self.calls("--bg"), asleep)
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertEqual(self.calls("stop"), ["stop job-own-07  .claude-work"])
 
     def test_it_is_not_stopped_in_mid_turn_or_with_work_uncommitted(self):
         self.old.now("busy")
         stopped = []
         self.when(lambda: self.calls("stop"), lambda: stopped.append(self.time))
-        (self.direction / "now.md").write_text("old")
+        (self.workstream / "now.md").write_text("old")
         self.git("add", "now.md")
         self.commit("a file")
-        self.when(lambda: self.time > T0 + 100, lambda: (self.direction / "now.md").write_text("new"))
+        self.when(lambda: self.time > T0 + 100, lambda: (self.workstream / "now.md").write_text("new"))
         self.when(lambda: self.time > T0 + 200, lambda: self.old.now("idle"))
         self.when(lambda: self.time > T0 + 900, lambda: self.git("commit", "--all", "--quiet", "--message", "last"))
         self.takes_over()
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertGreater(stopped[0], T0 + 900)
 
     def test_uncommitted_work_is_refused_at_once(self):
-        (self.direction / "now.md").write_text("old")
+        (self.workstream / "now.md").write_text("old")
         self.git("add", "now.md")
-        code, out = self.relay()
+        code, out = self.handover()
         self.assertEqual((code, self.calls()), (2, []))
         self.assertIn("now.md", out)
 
@@ -805,7 +811,7 @@ class Relay(Case):
             with self.subTest(status):
                 self.tearDownSubtest()
                 self.old.now(status)
-                code, out = self.relay()
+                code, out = self.handover()
                 self.assertEqual((code, self.calls(), len(self.told)), (2, [], 1), out)
                 self.assertIn(f"({status})", out)
                 self.assertIn(f"({status})", self.told[0])
@@ -816,27 +822,27 @@ class Relay(Case):
         self.when(lambda: self.calls("stop"), lambda: stopped.append(self.time))
         self.when(lambda: self.time > T0 + 900, lambda: self.old.now("idle"))
         self.takes_over()
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertGreater(stopped[0], T0 + 900)
 
     def test_called_off_before_the_stop(self):
         self.old.now("busy")
         self.when(lambda: self.time > T0 + 60, lambda: self.commit("own-07 goes on without own-08"))
-        self.assertEqual((self.relay()[0], self.calls()), (2, []))
+        self.assertEqual((self.handover()[0], self.calls()), (2, []))
 
     def test_one_still_at_work_at_the_time_goes_on_alone(self):
         self.old.now("busy")
-        (self.direction / "now.md").write_text("old")
+        (self.workstream / "now.md").write_text("old")
         self.git("add", "now.md")
         self.commit("a file")
-        self.when(lambda: True, lambda: (self.direction / "now.md").write_text("new"))
-        self.assertEqual(self.relay()[0], 2)
+        self.when(lambda: True, lambda: (self.workstream / "now.md").write_text("new"))
+        self.assertEqual(self.handover()[0], 2)
         self.assertEqual(self.calls(), [])
         self.assertIn("own-07", self.told[0])
 
     def test_one_that_cannot_be_stopped_goes_on_alone(self):
         Path(f"{self.claude}.deaf").touch()
-        self.assertEqual(self.relay()[0], 2)
+        self.assertEqual(self.handover()[0], 2)
         self.assertEqual(self.calls("--bg"), [])
         self.assertEqual(len(self.told), 1)
 
@@ -851,7 +857,7 @@ class Relay(Case):
             with self.subTest(text):
                 self.tearDownSubtest()
                 self.when(lambda: self.calls("stop"), action)
-                self.assertEqual(self.relay()[0], 2)
+                self.assertEqual(self.handover()[0], 2)
                 self.assertEqual(self.calls("--bg"), [])
                 self.assertEqual(len(self.told), 1)
 
@@ -871,26 +877,26 @@ class Relay(Case):
         self.commit("own-08 has taken over")
         self.commit("own-05 goes on without own-06")
         for name in "own-06", "own-07", "own-08", "own-09":
-            self.assertEqual((self.relay(name=name)[0], self.calls()), (2, []), name)
+            self.assertEqual((self.handover(name=name)[0], self.calls()), (2, []), name)
 
     def test_a_failed_start_is_tried_again(self):
         broken = Path(f"{self.claude}.broken")
         broken.touch()
         self.when(lambda: len(self.calls("--bg")) == 2, broken.unlink)
         self.takes_over(after=3)
-        code, out = self.relay()
+        code, out = self.handover()
         self.assertEqual((code, len(self.calls("--bg")), len(self.told)), (0, 3, 1), out)
 
     def test_after_three_tries_it_says_so(self):
         Path(f"{self.claude}.broken").touch()
-        code, out = self.relay()
+        code, out = self.handover()
         self.assertEqual((code, len(self.calls("--bg")), len(self.told)), (2, 3, 1))
         self.assertIn("no network", out)
         self.assertIn("own-08", self.told[0])
 
     def test_a_successor_that_does_not_take_over_is_stopped_before_the_next_try(self):
         self.takes_over(after=2)
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertEqual([c.split()[0] for c in self.calls()], ["stop", "--bg", "stop", "--bg"])
         self.assertEqual(len(account.running("work")), 1)
 
@@ -902,7 +908,7 @@ class Relay(Case):
                 self.commit("own-08 has taken over")
             stop(on, session)
         with mock.patch.object(account, "stop", late):
-            code, out = self.relay()
+            code, out = self.handover()
         self.assertEqual((code, len(self.calls("--bg")), len(account.running("work"))), (0, 2, 1), out)
 
     def test_a_takeover_counts_only_while_the_successor_runs(self):
@@ -914,7 +920,7 @@ class Relay(Case):
                 Path(f"{self.claude}.broken").touch()
             stop(on, session)
         with mock.patch.object(account, "stop", late):
-            code, out = self.relay()
+            code, out = self.handover()
         self.assertEqual((code, len(self.calls("--bg")), account.running("work")), (2, 3, []), out)
         self.assertIn("nobody goes on", self.told[0])
 
@@ -926,19 +932,19 @@ class Relay(Case):
         began = []
         self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
         self.takes_over()
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertTrue(120 <= began[0] - T0 - 2 * HOUR < 200, began)
 
     def test_used_up_with_the_other_account_not_trusted(self):
         self.reading("work", 99, 40, h5_in=2 * HOUR, ago=0)
         self.trust("private")
         self.takes_over()
-        code, out = self.relay()
+        code, out = self.handover()
         self.assertEqual((code, len(self.calls("--bg"))), (0, 1), out)
 
     def test_one_that_cannot_be_stopped_is_the_last_try(self):
         self.when(lambda: self.calls("--bg"), Path(f"{self.claude}.deaf").touch)
-        self.assertEqual(self.relay()[0], 2)
+        self.assertEqual(self.handover()[0], 2)
         self.assertEqual(len(self.calls("--bg")), 1)
 
     def test_used_up_again_at_the_time_it_waits_for_the_next_reset(self):
@@ -949,43 +955,43 @@ class Relay(Case):
         self.when(lambda: self.calls("stop"), used_up)
         self.when(lambda: self.calls("--bg"), lambda: began.append(self.time))
         self.takes_over()
-        self.assertEqual(self.relay()[0], 0)
+        self.assertEqual(self.handover()[0], 0)
         self.assertGreater(began[0], T0 + 6 * HOUR)
 
     def test_only_a_background_session_can_end_itself(self):
         for env in {"CLAUDE_CODE_SESSION_ID": "id-other"}, {"CLAUDE_CODE_SESSION_ID": ""}:
-            self.assertEqual((self.relay(**env)[0], self.calls()), (2, []))
+            self.assertEqual((self.handover(**env)[0], self.calls()), (2, []))
 
     def test_what_start_would_refuse_is_refused_before_the_stop(self):
         self.trust("work")
         self.trust("private")
-        self.assertEqual((self.relay()[0], self.calls()), (2, []))
+        self.assertEqual((self.handover()[0], self.calls()), (2, []))
         self.trust("work", self.mine)
-        self.assertEqual((self.relay(prompt=" ")[0], self.calls()), (2, []))
+        self.assertEqual((self.handover(prompt=" ")[0], self.calls()), (2, []))
 
     def test_without_a_reading_it_wants_a_time(self):
         for name in "private", "work":
             for log in (self.config[name] / "usage").iterdir():
                 log.unlink()
-        code, out = self.relay()
+        code, out = self.handover()
         self.assertEqual((code, self.calls()), (2, []))
         self.assertIn("--at", out)
 
     def test_one_at_a_time_for_a_direction(self):
-        with account.waiting(str(self.direction)):
-            code, out = self.relay()
+        with account.waiting(str(self.workstream)):
+            code, out = self.handover()
         self.assertEqual((code, self.calls()), (2, []))
         self.assertIn("waits already", out)
 
     def test_a_fault_of_its_own_is_told_too(self):
         with mock.patch.object(account, "stop", side_effect=OSError("odd")):
-            self.assertEqual(self.relay()[0], 2)
+            self.assertEqual(self.handover()[0], 2)
         self.assertIn("odd", self.told[0])
 
     def test_a_fault_in_the_start_is_a_failed_try(self):
         self.takes_over(after=2)
         with mock.patch.object(account, "shows_up", side_effect=[OSError("odd"), "j1"]):
-            code, out = self.relay()
+            code, out = self.handover()
         self.assertEqual((code, len(self.calls("--bg"))), (0, 2), out)
         self.assertIn("odd", out)
 
@@ -1005,7 +1011,7 @@ sys.exit(a.main())
             (self.config[name] / "usage/2027-01-15.jsonl").unlink()
         self.reading("work", 96, 40, h5_in=3, ago=0)
         self.reading("private", 96, 99, ago=0)
-        command = [sys.executable, "-B", str(driver), "relay", str(self.mine), "--name", "own-08", "--direction", str(self.direction), "--", "x"]
+        command = [sys.executable, "-B", str(driver), "handover", str(self.mine), "--name", "own-08", "--workstream", str(self.workstream), "--", "x"]
         env = {**self.env, "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "id-own-07", "CLAUDE_CONFIG_DIR": str(self.config["work"])}
         self.old.now("busy")
         first, second = (subprocess.run(command, env=env, capture_output=True, text=True, timeout=30) for _ in range(2))

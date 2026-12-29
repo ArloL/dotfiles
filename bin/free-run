@@ -4,7 +4,7 @@
 It works in a throwaway Podman container with a full shell and internet: it can build, run tests and iterate. The container
 fetches the repository without credentials and gets nothing of this machine: no files, no logins, no local network. The
 prompt is sent as it is, so keep private things out of it. The patch is untrusted: read it before running it here.
-In a Claude Code session it claims its memory with `lease`, if there is one. A Podman machine that it started it also stops.
+In a Claude Code session it claims its memory with `resource-lease`, if there is one. A Podman machine that it started it also stops.
 Exit codes: 0 done, 75 no memory free or no usable answer from the model (take Haiku instead), 2 error."""
 import argparse
 import contextlib
@@ -23,7 +23,7 @@ from pathlib import Path
 
 FOLDER = Path(__file__).resolve().parent.parent / "config/free-run"
 LOCK = Path.home() / ".local/state/free-run.lock"
-UNAVAILABLE = 75  # EX_TEMPFAIL, as lease
+UNAVAILABLE = 75  # EX_TEMPFAIL, as resource-lease
 # Only models with zero retention and no training, see https://opencode.ai/docs/zen/ (read 2026-12-27)
 MODELS = ["deepseek-v4.1-flash-free", "hy4-flash-free"]
 NETWORK = "free-run"
@@ -53,17 +53,17 @@ def must(*arguments):
 
 @contextlib.contextmanager
 def leased(amount, seconds):
-    if not shutil.which("lease") or not os.environ.get("CLAUDE_CODE_SESSION_ID"):  # only a session can hold one
+    if not shutil.which("resource-lease") or not os.environ.get("CLAUDE_CODE_SESSION_ID"):  # only a session can hold one
         yield
         return
-    result = subprocess.run(["lease", "take", "--need", f"memory={amount}G", "--for", f"{seconds // 60 + 1}m", "--why", "free-run",
+    result = subprocess.run(["resource-lease", "take", "--need", f"memory={amount}G", "--for", f"{seconds // 60 + 1}m", "--why", "free-run",
                              "--worker", NAME], capture_output=True, text=True)
     if result.returncode:
         raise Unavailable(f"no lease on {amount} GB of memory: {(result.stdout + result.stderr).strip()}")
     try:
         yield
     finally:
-        result = subprocess.run(["lease", "release", "memory", "--worker", NAME], capture_output=True, text=True)
+        result = subprocess.run(["resource-lease", "release", "memory", "--worker", NAME], capture_output=True, text=True)
         if result.returncode:
             print(f"free-run: the lease was not released: {(result.stdout + result.stderr).strip()}", file=sys.stderr)
 
