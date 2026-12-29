@@ -60,14 +60,19 @@ Anything allowed that isn't listed here needs a reason or gets turned off.
 | App | Allowed | Why |
 |---|---|---|
 | Albert | Full Disk Access | `apple_notes` plugin |
+| Firefox | Screen & System Audio Recording, Microphone, Camera | Slack calls in the browser |
+| Ghostty, VS Code | Full Disk Access | scripts and Claude, including the query above |
 | Handy | Device Control and Data Access, Microphone | dictation into other apps |
-| Slack | Screen & System Audio Recording, Microphone | fallback for calls |
-| Teams | Screen & System Audio Recording, Microphone | calls |
+| Slack | Screen & System Audio Recording, Microphone, Camera | fallback for calls |
+| Teams | Screen & System Audio Recording, Microphone, Camera | calls |
 | Terminal | Full Disk Access | fallback for Ghostty |
 | VS Code | Automation of Music | `music-stuff` tests, which skip without it |
 
 Ghostty and VS Code get Device Control and Data Access, and VS Code Screen &
-System Audio Recording, only while Breezy's replay and platform tests run. File Sharing stays on where it is used.
+System Audio Recording, only while Breezy's replay and platform tests run. VS
+Code gets Camera only for Breezy's `phone-record.swift`, which records an iPhone
+over USB. IntelliJ needs no Files & Folders access. File Sharing stays on where
+it is used.
 
 ## System
 
