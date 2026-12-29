@@ -321,7 +321,7 @@ class Hook(unittest.TestCase):
         (self.home / ".config").mkdir()
         (self.home / ".config/claude").symlink_to(SCRIPT.parent)
         [entry] = json.loads(SETTINGS.read_text())["hooks"]["PreToolUse"]
-        [self.hook] = entry["hooks"]
+        [self.hook] = [h for h in entry["hooks"] if "kill_hook.py" in h["command"]]
         self.assertEqual((entry["matcher"], self.hook["if"]), ("Bash", "Bash(*kill*)"))
 
     def run_hook(self, command, **env):
