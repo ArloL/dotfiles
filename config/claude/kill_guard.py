@@ -17,7 +17,7 @@ import time
 FOLDER = os.path.expanduser("~/.local/state/kill-guard")
 KEPT = 86400
 LONGEST = 200_000  # parsing takes quadratic time
-SAY_PKILL = "use `pkill`, options before the pattern (`pkill -f PATTERN`, `pkill -P PID`): it checks whose the processes are. Or keep the pid at the start (`cmd & pid=$!`)"
+SAY_PKILL = "keep the pid at the start (`cmd & pid=$!`) and end it with `kill $pid`. Without it, use plain `pkill`, options before the pattern (`pkill -f PATTERN`, `pkill -P PID`): it checks whose the processes are"
 LEAVE_IT = "Leave it running; if the owner wants it ended, ask them to do it (`! kill PID`)"
 
 KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "coproc"}

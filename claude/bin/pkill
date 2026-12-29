@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 
+LINUX = sys.platform == "linux"
 REFUSED = 77  # EX_NOPERM; pkill's own: 0 signalled, 1 no match, 2 usage, 3 error
 SIGNALS = {s.name[3:]: int(s) for s in signal.Signals}
 SHOWN = 10
@@ -51,8 +52,23 @@ def send(pid, number):
     os.kill(pid, number)
 
 
+def read_proc(pid, name):
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as f:
+            return f.read()
+    except OSError:  # ended, or another user's
+        return b""
+
+
 def arguments(pid):
     """Program, arguments and environment. The environment is empty for Apple's programs, all is for other users'."""
+    if LINUX:
+        try:
+            program = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            program = ""
+        words, environment = ([os.fsdecode(w) for w in data.split(b"\0")[:-1]] for data in (read_proc(pid, "cmdline"), read_proc(pid, "environ")))
+        return re.sub(r" \(deleted\)$", "", program), words, environment  # as after an update
     size = ctypes.c_size_t(len(buffer))
     if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, buffer, ctypes.byref(size), None, 0) or size.value < 4:  # KERN_PROCARGS2
         return "", [], []
@@ -158,12 +174,28 @@ def signal_number(text):
     return SIGNALS.get(name[3:] if name.startswith("SIG") else name)
 
 
+def take_signal(args):
+    """The signal, which may be anywhere, and the other arguments."""
+    number, rest = signal.SIGTERM, []
+    for i, arg in enumerate(args):
+        if arg == "--":
+            rest += args[i:]
+            break
+        if arg.startswith("-") and signal_number(arg[1:]) is not None:
+            number = signal_number(arg[1:])
+        else:
+            rest.append(arg)
+    return number, rest
+
+
 def split(args, options):
-    """getopt, but options after the first pattern are refused: the real tools take them as further patterns."""
+    """getopt, but options after the first pattern are refused: macOS's tools take them as further patterns, Linux's as options."""
     try:
-        found, names = getopt.getopt(args, options)
+        found, names = (getopt.gnu_getopt if LINUX else getopt.getopt)(args, options)
     except getopt.GetoptError as e:
         raise Usage(str(e))
+    if LINUX:
+        return found, names
     ended = "--" in args[:len(args) - len(names)]
     late = [n for n in names if n.startswith("-")]
     if late and not ended:
@@ -171,7 +203,42 @@ def split(args, options):
     return found, names
 
 
+def started(pid):
+    """When, in ticks since the boot, on Linux."""
+    fields = read_proc(pid, "stat").rpartition(b")")[2].split()
+    return int(fields[19]) if fields else 0
+
+
+def find_pkill_linux(args):
+    """Linux's pgrep also finds its callers, whose command lines hold the pattern; macOS's leaves them out."""
+    number, args = take_signal(args)
+    found, names = split(args, "F:G:LO:P:U:efg:inor:s:t:u:x")
+    flags = [o for o, _ in found]
+    if {"-n", "-o"} <= set(flags):
+        raise Usage("-n and -o exclude each other")
+    selection = [word for o, value in found if o not in ("-e", "-n", "-o") for word in ((o, value) if value else (o,))]
+    if not selection and not names:
+        raise Usage("nothing says which processes")
+    pids = pgrep(*selection, "--", *names)
+    processes = Processes()
+    pids = [pid for pid in pids if pid in processes.all and pid not in processes.callers]
+    if pids and ("-n" in flags or "-o" in flags):
+        pids = [(max if "-n" in flags else min)(pids, key=lambda pid: (started(pid), pid))]
+    return number, pids, processes, "-e" in flags, True
+
+
+def pgrep(*args):
+    p = run("/usr/bin/pgrep", *args)
+    if p.returncode == 2:
+        raise Usage("see pgrep's message")
+    if p.returncode not in (0, 1):
+        raise Refused(f"pgrep failed with {p.returncode}")
+    return [int(pid) for pid in p.stdout.split()]
+
+
 def find_pkill(args):
+    if LINUX:
+        return find_pkill_linux(args)
     number = signal.SIGTERM
     if args and args[0].startswith("-") and signal_number(args[0][1:]) is not None:
         number, args = signal_number(args[0][1:]), args[1:]
@@ -180,27 +247,18 @@ def find_pkill(args):
     if "-I" in flags:
         raise Refused("-I asks, and nobody is there to answer")
     selection = [word for o, value in found if o != "-l" for word in ((o, value) if o[1] in "FGPUgtu" else (o,))]
-    p = run("/usr/bin/pgrep", *selection, "--", *names)
-    if p.returncode == 2:
-        raise Usage("see pgrep's message")
-    if p.returncode not in (0, 1):
-        raise Refused(f"pgrep failed with {p.returncode}")
-    return number, [int(pid) for pid in p.stdout.split()], Processes(), "-l" in flags, True
+    return number, pgrep(*selection, "--", *names), Processes(), "-l" in flags, True
 
 
 def find_killall(args):
-    number, rest = signal.SIGTERM, []
-    for i, arg in enumerate(args):  # the signal may be anywhere
-        if arg == "--":
-            rest += args[i:]
-            break
-        if arg.startswith("-") and signal_number(arg[1:]) is not None:
-            number = signal_number(arg[1:])
-        else:
-            rest.append(arg)
-    found, names = split(rest, "c:deImqst:u:vz")
+    number, rest = take_signal(args)
+    found, names = split(rest, "egiIo:qrs:u:vwy:" if LINUX else "c:deImqst:u:vz")
     given = dict(found)
-    for o in ("-I", "-m", "-t"):
+    if LINUX and "-s" in given:
+        number = signal_number(given.pop("-s"))
+        if number is None:
+            raise Usage("unknown signal")
+    for o in ("-g", "-i", "-I", "-o", "-r", "-w", "-y") if LINUX else ("-I", "-m", "-t"):
         if o in given:
             raise Refused(f"{o} isn't supported in a session; pkill takes a regular expression, and -t")
     if not names and not {"-c", "-u"} & given.keys():
@@ -215,7 +273,9 @@ def find_killall(args):
     for pid, (_, effective, real, _) in processes.all.items():
         words = arguments(pid)[1]
         name = words[0].rpartition("/")[2] if words else None
-        if name is None or pid == os.getpid() or uid != (effective if "-e" in given else real):
+        if LINUX and words and name not in names:  # a script goes by its own name there, not its interpreter's
+            name = os.fsdecode(read_proc(pid, "comm")).rstrip("\n")
+        if name is None or pid == os.getpid() or uid != (effective if LINUX or "-e" in given else real):
             continue
         if ("-c" not in given or name[:16] == given["-c"][:16]) and (not names or name in names):
             pids.append(pid)
