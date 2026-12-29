@@ -119,6 +119,17 @@ class Ownership(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.guard = hook.load_guard()
+        real = self.guard.Processes.chain
+
+        def chain(processes, pid):
+            """Ends at this test: above it may be a Claude, or the app whose terminal it runs in."""
+            for p in real(processes, pid):
+                yield p
+                if p == os.getpid():
+                    return
+        patch = mock.patch.object(self.guard.Processes, "chain", chain)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.processes = self.guard.Processes
 
     def start(self, session, *args, **options):

@@ -37,6 +37,17 @@ class KillGuard(unittest.TestCase):
         for patch in (mock.patch.dict(os.environ, env), mock.patch.object(guard, "send"), mock.patch.object(os, "execv")):
             patch.start()
             self.addCleanup(patch.stop)
+        real = guard.Processes.chain
+
+        def chain(processes, pid):
+            """Ends at this test: above it may be a Claude, or the app whose terminal it runs in."""
+            for p in real(processes, pid):
+                yield p
+                if p == os.getpid():
+                    return
+        patch = mock.patch.object(guard.Processes, "chain", chain)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def start(self, *args, session=None, executable=None, **options):
         p = subprocess.Popen(args, executable=executable, env={**os.environ, "CLAUDE_CODE_SESSION_ID": session or self.session}, **options)
