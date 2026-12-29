@@ -1,16 +1,22 @@
-name: Check Claude status line
+name: Check Claude tooling
 
 on:
   push:
     branches:
     - main
     paths:
+    - bin/**
+    - claude/bin/**
+    - claude/skills/**
     - config/claude/**
     - .github/workflows/check-statusline.yaml
   pull_request:
     branches:
     - main
     paths:
+    - bin/**
+    - claude/bin/**
+    - claude/skills/**
     - config/claude/**
     - .github/workflows/check-statusline.yaml
   workflow_dispatch:
@@ -32,3 +38,23 @@ jobs:
       with:
         persist-credentials: false
     - run: python3 -m unittest discover -s config/claude/tests
+  tools:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+        - bin/tests
+        - claude/skills/orchestrating/scripts
+        - claude/skills/cloud-sessions/scripts
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    # macOS's own Python, as the tools run on it
+    - run: /usr/bin/python3 -m unittest discover -s "$TESTS"
+      env:
+        TESTS: ${{ matrix.tests }}
