@@ -104,6 +104,11 @@
             "if": "Bash(*kill*)",
             "command": "i=$(cat); case $i in *kill*) ;; *) exit 0 ;; esac; s=~/.config/claude/kill_hook.py; for p in /opt/homebrew/bin/python3 /usr/bin/python3 \"$(command -v python3)\"; do [ -x \"$p\" ] && break; done; [ -r \"$s\" ] && [ -x \"$p\" ] || exit 0; printf %s \"$i\" | \"$p\" -I -S \"$s\" || exit 1",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "i=$(cat); case $i in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; case $i in *sleep*|*'\"timeout\"'*) ;; *) exit 0 ;; esac; s=~/.config/claude/wait_hook.py; for p in /opt/homebrew/bin/python3 /usr/bin/python3 \"$(command -v python3)\"; do [ -x \"$p\" ] && break; done; [ -r \"$s\" ] && [ -x \"$p\" ] || exit 0; printf %s \"$i\" | \"$p\" -I -S \"$s\" || exit 1",
+            "timeout": 10
           }
         ]
       }
