@@ -57,7 +57,7 @@ cat {self.home}/tar; exit {code}
 
     def lease(self, code=0):
         os.environ["CLAUDE_CODE_SESSION_ID"] = "s"
-        self.program("lease", f'echo "lease $*" >> {self.home}/calls; [ "$1" = release ] || exit {code}\n')
+        self.program("resource-lease", f'echo "resource-lease $*" >> {self.home}/calls; [ "$1" = release ] || exit {code}\n')
 
     def calls(self, *starts):
         return [c for c in self.seen("calls").splitlines() if c.startswith(starts)]
@@ -119,15 +119,15 @@ cat {self.home}/tar; exit {code}
     def test_leases_the_containers_memory_if_the_machine_runs(self):
         self.lease()
         self.run_it("--timeout", "60", "x")
-        self.assertEqual([f"lease take --need memory=4G --for 17m --why free-run --worker {free_run.NAME}", "run --rm",
-                          f"lease release memory --worker {free_run.NAME}"], self.calls("lease", "run", "machine"))
+        self.assertEqual([f"resource-lease take --need memory=4G --for 17m --why free-run --worker {free_run.NAME}", "run --rm",
+                          f"resource-lease release memory --worker {free_run.NAME}"], self.calls("resource-lease", "run", "machine"))
 
     def test_leases_the_whole_machine_if_it_starts_it_and_stops_it_before_the_release(self):
         self.lease()
         self.result(START, text("fine"), STOP, missing="'info '")
         self.run_it("x")
-        steps = [c.split(" --")[0] for c in self.calls("lease", "run", "machine s")]
-        self.assertEqual(["lease take", "machine start", "run", "machine stop", "lease release memory"], steps)
+        steps = [c.split(" --")[0] for c in self.calls("resource-lease", "run", "machine s")]
+        self.assertEqual(["resource-lease take", "machine start", "run", "machine stop", "resource-lease release memory"], steps)
         self.assertIn("memory=8G", self.seen("calls"))
 
     def test_no_memory_is_unavailable_and_starts_nothing(self):
@@ -135,13 +135,13 @@ cat {self.home}/tar; exit {code}
         self.result(missing="'info '")
         with self.assertRaisesRegex(free_run.Unavailable, "no lease on 8 GB"):
             self.run_it("x")
-        self.assertEqual([], self.calls("machine s", "run", "lease release"))
+        self.assertEqual([], self.calls("machine s", "run", "resource-lease release"))
 
     def test_outside_a_session_there_is_no_lease(self):
         self.lease()
         os.environ["CLAUDE_CODE_SESSION_ID"] = ""
         self.run_it("x")
-        self.assertEqual([], self.calls("lease"))
+        self.assertEqual([], self.calls("resource-lease"))
 
     def test_the_machine_stays_on_for_other_containers(self):
         self.result(START, text("fine"), STOP, missing="'info '")
@@ -155,7 +155,7 @@ cat {self.home}/tar; exit {code}
         with self.assertRaises(free_run.Error):
             self.run_it("x")
         self.assertEqual(["rm --force", "machine stop"], self.calls("rm", "machine stop"))
-        self.assertEqual(1, len(self.calls("lease release")))
+        self.assertEqual(1, len(self.calls("resource-lease release")))
 
     def test_a_repository_that_is_not_public_is_an_error(self):
         self.result(code=3)

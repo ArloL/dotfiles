@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage passes --usage or 99 %, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each of these wakes one --wait, not the next), a run on main goes red, a new line stands in the inbox, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
+"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `resource-lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage passes --usage or 99 %, a lease of the session is overdue, about to be lost or asked for with `resource-lease ask` (each of these wakes one --wait, not the next), a run on main goes red, a new line stands in the inbox, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
 import argparse
 import functools
 import json
@@ -150,7 +150,7 @@ def next_account():
 def leases(session):
     """A line per lease of this session, per request for one and per waiter in its queue, each with a key if it is worth waking for, the same until something changes."""
     try:
-        out = subprocess.run([program("lease"), "status", "--json"], capture_output=True, text=True, timeout=30)
+        out = subprocess.run([program("resource-lease"), "status", "--json"], capture_output=True, text=True, timeout=30)
         if out.returncode:
             raise ValueError((out.stderr.strip().splitlines() or [f"exit {out.returncode}"])[-1])
         state, lines, held = json.loads(out.stdout), [], set()
@@ -160,7 +160,7 @@ def leases(session):
             held.add(x["resource"])
             left, name = x["seconds_left"], x["resource"] + (f" (worker {x['worker']})" if x["worker"] else "")
             due = f"{left / 60:.0f} min left" if left >= 0 else f"overdue by {-left / 60:.0f} min"
-            # `lease` gives it away at its end if the session has been quiet for 10 min; 2 of them are for our polls
+            # `resource-lease` gives it away at its end if the session has been quiet for 10 min; 2 of them are for our polls
             lost = left <= 180 and left + (x.get("seconds_quiet") or 0) >= 480
             key = f"{'end' if left < 0 else 'soon'} {name} {x['until']}" if left < 0 or lost else None
             lines.append((f"{name}, {due}, for {x['why']}  {'! extend or release it' if key else 'ok'}", key))
@@ -177,7 +177,7 @@ def leases(session):
                 lines.append((f"{who} waits for {resource}, for {why}: release it when your step ends", None))
         return lines
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
-        return [(f"! lease status failed: {e}", None)]
+        return [(f"! resource-lease status failed: {e}", None)]
 
 
 def moves_in(command, cwd=None):

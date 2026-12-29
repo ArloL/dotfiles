@@ -410,10 +410,10 @@ def status(a):
     return 0
 
 
-# --- relay ---------------------------------------------------------------------------------
+# --- handover ---------------------------------------------------------------------------------
 
-def relay(a):
-    direction, checkout = existing(a.direction), existing(a.folder)
+def handover(a):
+    workstream, checkout = existing(a.workstream), existing(a.folder)
     if not a.prompt.strip():
         raise Error("the prompt is empty")
     me = os.environ.get("CLAUDE_CODE_SESSION_ID")
@@ -422,16 +422,16 @@ def relay(a):
         raise Error("only a background session can end itself, and this isn't one")
     if any(a.name == s.get("name") for n in ACCOUNTS for s in running(n)):
         raise Error(f"{a.name} runs already")
-    if used := [c for c in commits(direction, "HEAD") if f"{a.name} has taken over" in c or f"goes on without {a.name}" in c]:
+    if used := [c for c in commits(workstream, "HEAD") if f"{a.name} has taken over" in c or f"goes on without {a.name}" in c]:
         raise Error(f"{a.name} was used before: {used[0]}")
-    if changed := uncommitted(direction):
-        raise Error(f"commit first, in {tilde(direction)}:\n{changed}")
+    if changed := uncommitted(workstream):
+        raise Error(f"commit first, in {tilde(workstream)}:\n{changed}")
     at = moment(a.at) if a.at else None
     fresh = fresh_from(checkout, a.account)
     if not (at or fresh):
         raise Error("no reading of the usage, so no reset is known: name a time with --at")
-    at, base = at or fresh, head(direction)
-    with waiting(direction) as log:
+    at, base = at or fresh, head(workstream)
+    with waiting(workstream) as log:
         print(f"{old['name']} is stopped once its turn has ended, {a.name} starts at {clock(at)}: end your turn now.\nlog: {tilde(log.name)}", flush=True)
         pid = detach(log)
         if pid:
@@ -440,8 +440,8 @@ def relay(a):
         try:
             stay_awake()
             say(f"{old['name']} on {account} ends, {a.name} at {iso(at)}, pid {os.getpid()}")
-            end(account, old, a.name, direction, base, at)
-            succeed(a, old["name"], direction, base, at)
+            end(account, old, a.name, workstream, base, at)
+            succeed(a, old["name"], workstream, base, at)
         except Exception as e:  # nobody else would hear of it
             text, result = str(e) if isinstance(e, Error) else f"{a.name}: {type(e).__name__}: {e}", 2
         else:
@@ -451,15 +451,15 @@ def relay(a):
         return result
 
 
-def end(account, old, new, direction, base, at):
+def end(account, old, new, workstream, base, at):
     """Stop the old session once all is committed and its turn has ended."""
     deadline = max(at, now() + GRACE)
     while True:
-        clear(old["name"], new, direction, base)
+        clear(old["name"], new, workstream, base)
         state = next((s.get("status") for s in running(account) if s.get("jobId") == old["jobId"]), None)
         if not state:
             return
-        changed = uncommitted(direction)
+        changed = uncommitted(workstream)
         if state == "idle" and not changed:  # "busy" or "shell": a worker or command of its own may still run
             return stop(account, old)
         if now() >= deadline:
@@ -468,13 +468,13 @@ def end(account, old, new, direction, base, at):
         sleep(POLL)
 
 
-def succeed(a, old, direction, base, at):
+def succeed(a, old, workstream, base, at):
     """Start the new session at that time, again if it doesn't take over; never beside another."""
     tries = 0
     while True:
         while now() < at:  # by the clock; all other waits by ticks, which stand still while the Mac sleeps
             sleep(min(60, at - now()))
-        clear(old, a.name, direction, base, own=tries > 0)
+        clear(old, a.name, workstream, base, own=tries > 0)
         if any(s.get("name") in (old, a.name) for n in ACCOUNTS for s in running(n)):
             raise Error(f"{old} or {a.name} runs already, nothing started")
         tries += 1
@@ -488,7 +488,7 @@ def succeed(a, old, direction, base, at):
             continue
         until = ticks() + (TAKEOVER if result in (0, MAY_RUN) else RETRY)
         while ticks() < until:
-            if any(f"{a.name} has taken over" in c for c in commits(direction, f"{base}..HEAD")) and \
+            if any(f"{a.name} has taken over" in c for c in commits(workstream, f"{base}..HEAD")) and \
                     any(s.get("name") == a.name for n in ACCOUNTS for s in running(n)):
                 return
             sleep(POLL)
@@ -501,11 +501,11 @@ def succeed(a, old, direction, base, at):
             raise Error(f"{a.name} hasn't taken over in {TRIES} tries, and {old} has ended: nobody goes on")
 
 
-def clear(old, new, direction, base, own=False):
+def clear(old, new, workstream, base, own=False):
     """Raise if someone else has taken over since, or it was called off. own: the new one's commit is from an earlier try."""
-    for c in commits(direction, f"{base}..HEAD"):
+    for c in commits(workstream, f"{base}..HEAD"):
         if f"goes on without {new}" in c or "has taken over" in c and not (own and f"{new} has taken over" in c):
-            raise Error(f"{new} isn't started by {old}'s order, as {tilde(direction)} says: {c}")
+            raise Error(f"{new} isn't started by {old}'s order, as {tilde(workstream)} says: {c}")
 
 
 def stop(account, session):
@@ -546,36 +546,36 @@ def moment(text):
     raise Error(f"--at {text}: HH:MM or YYYY-MM-DD HH:MM, not in the past")
 
 
-def git(direction, *args):
-    done = subprocess.run(["git", "--no-optional-locks", "-C", direction, *args], env={"PATH": tools(), "HOME": HOME, "LC_ALL": "C"},
+def git(workstream, *args):
+    done = subprocess.run(["git", "--no-optional-locks", "-C", workstream, *args], env={"PATH": tools(), "HOME": HOME, "LC_ALL": "C"},
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
     if done.returncode:
-        raise Error(f"git in {tilde(direction)}: {done.stderr.strip()}")
+        raise Error(f"git in {tilde(workstream)}: {done.stderr.strip()}")
     return done.stdout.rstrip()
 
 
-def head(direction):
-    return git(direction, "rev-parse", "HEAD")
+def head(workstream):
+    return git(workstream, "rev-parse", "HEAD")
 
 
-def commits(direction, which):
-    return git(direction, "log", "--format=%s", which).splitlines()
+def commits(workstream, which):
+    return git(workstream, "log", "--format=%s", which).splitlines()
 
 
-def uncommitted(direction):
-    return git(direction, "status", "--porcelain", "--untracked-files=no")
+def uncommitted(workstream):
+    return git(workstream, "status", "--porcelain", "--untracked-files=no")
 
 
 @contextlib.contextmanager
-def waiting(direction):
-    """The log, locked, so that one waits per direction; the lock outlives the caller, as the waiting process holds it too."""
-    path = Path(HOME, ".local/state/claude-account", re.sub(r"[^\w.-]", "-", os.path.relpath(direction, HOME)) + ".log")
+def waiting(workstream):
+    """The log, locked, so that one waits per workstream; the lock outlives the caller, as the waiting process holds it too."""
+    path = Path(HOME, ".local/state/claude-account", re.sub(r"[^\w.-]", "-", os.path.relpath(workstream, HOME)) + ".log")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as log:
         try:
             fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Error(f"one waits already for this direction: {tilde(str(path))}")
+            raise Error(f"one waits already for this workstream: {tilde(str(path))}")
         yield log
 
 
@@ -629,12 +629,15 @@ def word(text):
     return text
 
 
+OLD_NAMES = {"handover": ["relay"]}  # with --direction and bin/lease until the trial of the two accounts ends, 9 January 2027
+
+
 def main():
     p = argparse.ArgumentParser(prog="claude-account", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = p.add_subparsers(dest="command", required=True)
 
     def command(function, text, *options):
-        c = commands.add_parser(function.__name__, help=text, description=text)
+        c = commands.add_parser(function.__name__, help=text, description=text, aliases=OLD_NAMES.get(function.__name__, []))
         c.set_defaults(function=function)
         for names, more in options:
             c.add_argument(*names, **more)
@@ -645,9 +648,9 @@ def main():
     command(pick, "the account for a session in DIR, and why", folder, account, as_json)
     command(start, "start a background session there", folder, (["--name"], {"required": True, "type": word}),
             (["--model"], {"type": word}), account, (["prompt"], {"metavar": "-- PROMPT"}))
-    command(relay, "end the background session that runs this, its last act, and start its successor in DIR after the reset", folder,
+    command(handover, "end the background session that runs this, its last act, and start its successor in DIR after the reset", folder,
             (["--name"], {"required": True, "type": word, "help": "the successor"}),
-            (["--direction"], {"required": True, "metavar": "REPO", "help": "where it commits \"NAME has taken over\""}),
+            (["--workstream", "--direction"], {"required": True, "metavar": "REPO", "help": "where it commits \"NAME has taken over\""}),
             (["--at"], {"metavar": "TIME", "help": "HH:MM or YYYY-MM-DD HH:MM; else 2 min after the first reset that gives room"}),
             (["--model"], {"type": word}), account, (["prompt"], {"metavar": "-- PROMPT"}))
     command(status, "what is left of both accounts, and their running background sessions", as_json)

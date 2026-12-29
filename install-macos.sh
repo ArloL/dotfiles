@@ -88,7 +88,7 @@ setupBin() {
     local backupDir="${HOME}/dotfiles_backup/bin"
 
     # list of files/folders to symlink in homedir
-    local binfiles=("update-everything" "base64-encode-stdin.sh" "yarn-link"  "git-push-main" "get-audio" "get-video" "overcast-upload" "ghostty" "lease" "claude-account" "free-run")
+    local binfiles=("update-everything" "base64-encode-stdin.sh" "yarn-link"  "git-push-main" "get-audio" "get-video" "overcast-upload" "ghostty" "resource-lease" "lease" "claude-account" "free-run")
 
     mkdir -p "${HOME}/bin"
     chflags hidden "${HOME}/bin"

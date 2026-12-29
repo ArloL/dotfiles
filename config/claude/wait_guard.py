@@ -150,7 +150,7 @@ def main():
     if refused:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": f"wait-hook: refused, nothing of this command was run: {refused}."}}))
+            "permissionDecisionReason": f"wait-guard: refused, nothing of this command was run: {refused}."}}))
 
 
 if __name__ == "__main__":

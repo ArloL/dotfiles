@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import watch_ci
+import workstream_ci
 
 SHA, NEXT = "a" * 40, "b" * 40
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
@@ -123,9 +123,9 @@ class Case(unittest.TestCase):
                                                           "causes": self.causes}))
         out = io.StringIO()
         env = {"PATH": str(self.home), "FAKE_HOME": str(self.home)}
-        with mock.patch.dict(os.environ, env), mock.patch.object(watch_ci, "time", Clock()) as clock, \
+        with mock.patch.dict(os.environ, env), mock.patch.object(workstream_ci, "time", Clock()) as clock, \
                 contextlib.redirect_stdout(out):
-            self.code = watch_ci.main(["--repo", "o/r", *args])
+            self.code = workstream_ci.main(["--repo", "o/r", *args])
             self.took = clock.now
         self.calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.reruns = [c for _, c in self.calls if c[:2] == ["run", "rerun"]]

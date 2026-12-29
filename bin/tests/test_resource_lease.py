@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
-SCRIPT = Path(__file__).parent.parent / "lease"
+SCRIPT = Path(__file__).parent.parent / "resource-lease"
 loader = importlib.machinery.SourceFileLoader("lease", str(SCRIPT))
 lease = importlib.util.module_from_spec(importlib.util.spec_from_loader("lease", loader))
 loader.exec_module(lease)
@@ -67,7 +67,7 @@ class Case(unittest.TestCase):
 
     def run_as(self, name, *args):
         out = io.StringIO()
-        with mock.patch.dict(os.environ, self.env[name], clear=True), mock.patch.object(sys, "argv", ["lease", *args]), \
+        with mock.patch.dict(os.environ, self.env[name], clear=True), mock.patch.object(sys, "argv", ["resource-lease", *args]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = lease.main()
         return code, out.getvalue()
@@ -121,7 +121,7 @@ class Taking(Case):
                 code, out = self.run_as("a", "take", *wanted, *worker, "--for", "5m", "--why", "second")
                 self.assertEqual((code, self.state()["leases"]), (75, before))
                 self.assertNotIn("TAKEN", out)
-                for text in ("this session holds", "already", "why-a", f"until {before[0]['until'][11:16]}", "lease extend", "If it still runs, take with a --worker of its own, then --wait queues"):
+                for text in ("this session holds", "already", "why-a", f"until {before[0]['until'][11:16]}", "resource-lease extend", "If it still runs, take with a --worker of its own, then --wait queues"):
                     self.assertIn(text, out)
             self.run_as("a", "release", *worker)
 
@@ -196,19 +196,19 @@ class Asking(Case):
     def asks(self, name, *args):
         code, out = self.take(name, *args)
         self.assertEqual(code, 75)
-        return [line.strip() for line in out.splitlines() if "lease ask" in line]
+        return [line.strip() for line in out.splitlines() if "resource-lease ask" in line]
 
     def test_held_by_another(self):
         self.take("a", "xcode", "simulator")
-        self.assertEqual(self.asks("b", "xcode"), ['to ask the holder: lease ask xcode --why "..."'])
+        self.assertEqual(self.asks("b", "xcode"), ['to ask the holder: resource-lease ask xcode --why "..."'])
         self.assertEqual(self.asks("b", "xcode", "simulator", "screen", "--worker", "one"),
-                         ['to ask the holder: lease ask xcode --worker one --why "..." && lease ask simulator --worker one --why "..."'])
+                         ['to ask the holder: resource-lease ask xcode --worker one --why "..." && resource-lease ask simulator --worker one --why "..."'])
 
     def test_memory_short_with_a_lease_of_another(self):
         self.take("a", "--need", "memory=2G")
         self.time += MINUTE
         self.free = 3
-        self.assertEqual(self.asks("b", "--need", "memory=4G"), ['to ask the holder: lease ask memory --why "..."'])
+        self.assertEqual(self.asks("b", "--need", "memory=4G"), ['to ask the holder: resource-lease ask memory --why "..."'])
 
     def test_memory_unread(self):
         self.take("a", "--need", "memory=6G")
@@ -219,9 +219,9 @@ class Asking(Case):
     def test_ready_to_paste(self):
         self.take("a", "xcode")
         self.assertEqual(self.asks("b", "xcode", "--macos", "--worker", "it's $1"),
-                         ["to ask the holder: lease ask xcode --worker " + shlex.quote("it's $1") + ' --macos --why "..."'])
+                         ["to ask the holder: resource-lease ask xcode --worker " + shlex.quote("it's $1") + ' --macos --why "..."'])
         self.take("b", "simulator", "--worker", "two words")
-        self.assertIn("`lease extend --worker 'two words' simulator --for", self.take("b", "simulator", "--worker", "two words")[1])
+        self.assertIn("`resource-lease extend --worker 'two words' simulator --for", self.take("b", "simulator", "--worker", "two words")[1])
 
     def test_only_what_is_missing(self):
         self.take("a", "--need", "memory=2G")
@@ -568,7 +568,7 @@ class Order(Case):
             with mock.patch.object(lease.time, "sleep", side_effect=AssertionError("waits for itself")):
                 code, out = self.take("a", "simulator", "--need", "memory=3G", "--worker", "one", "--wait", "90m")
             self.assertEqual((code, self.state()["leases"], self.state()["queue"]), (75, before, []))
-            self.assertIn("If that step is over, `lease release --worker one memory`. If it still runs, take with a --worker of its own", out)
+            self.assertIn("If that step is over, `resource-lease release --worker one memory`. If it still runs, take with a --worker of its own", out)
             for text in ("after waiting", "waiting up to", "estimated wait"):
                 self.assertNotIn(text, out)
 
@@ -646,7 +646,7 @@ class WorkOnly(Case):
         self.assertEqual(code, 0)
         busy = self.take("b", "xcode")
         self.assertEqual(busy[0], 75)
-        for text in ("held by work session (id-a)", "about 20m left", "to ask the holder: lease ask xcode"):
+        for text in ("held by work session (id-a)", "about 20m left", "to ask the holder: resource-lease ask xcode"):
             self.assertIn(text, busy[1])
         self.assert_hidden(busy[1], self.run_as("b", "status")[1], self.run_as("b", "status", "--json")[1])
 

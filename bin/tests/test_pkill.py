@@ -19,8 +19,8 @@ from unittest import mock
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "claude/bin/pkill"
-loader = importlib.machinery.SourceFileLoader("kill_guard", str(SCRIPT))
-spec = importlib.util.spec_from_loader("kill_guard", loader)
+loader = importlib.machinery.SourceFileLoader("pkill", str(SCRIPT))
+spec = importlib.util.spec_from_loader("pkill", loader)
 guard = importlib.util.module_from_spec(spec)
 loader.exec_module(guard)
 SLEEP = "import time; print(flush=True); time.sleep(60)"

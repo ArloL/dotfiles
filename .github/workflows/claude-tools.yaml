@@ -9,7 +9,7 @@ on:
     - claude/bin/**
     - claude/skills/**
     - config/claude/**
-    - .github/workflows/check-statusline.yaml
+    - .github/workflows/claude-tools.yaml
   pull_request:
     branches:
     - main
@@ -18,7 +18,7 @@ on:
     - claude/bin/**
     - claude/skills/**
     - config/claude/**
-    - .github/workflows/check-statusline.yaml
+    - .github/workflows/claude-tools.yaml
   workflow_dispatch:
 permissions: {}
 
