@@ -387,6 +387,45 @@ class Accounts(Case):
                 self.assertIn(f"account   {said}\n", self.look("--usage", "95"))
 
 
+class Usage(Case):
+    def readings(self, h5, d7=10, resets=None):
+        """What `claude-account` says; the status file always says 1 %."""
+        resets = resets or (int(time.time()) // 600 + 12) * 600
+        (self.home / ".claude/statusline-latest.json").write_text(json.dumps(
+            {"rate_limits": {"five_hour": {"used_percentage": 1, "resets_at": resets}}}))
+        u = {"h5_left": 100 - h5, "h5_resets": resets, "d7_left": 100 - d7, "d7_resets": resets + 86400, "read_seconds_ago": 60}
+        self.program("claude-account", f"import json\nprint(json.dumps({{'accounts': {{'private': {u!r}, 'work': None}}}}))")
+        return resets
+
+    def wait(self, usage="95"):
+        return self.run_script("--session", "s", "--wait", "--deadline", "0", "--usage", usage)
+
+    def test_highest_reading_of_all_sessions(self):
+        self.readings(96)
+        self.assertIn("five hour 96 %, seven day 10 %, read 1 min ago  ! pause", self.wait())
+
+    def test_wakes_once_at_the_limit_and_once_at_99(self):
+        for h5, wakes in (94, False), (95, True), (97, False), (99, True), (100, False):
+            self.readings(h5)
+            self.assertEqual("nothing passed a limit" not in self.wait(), wakes, h5)
+
+    def test_wakes_again_in_the_next_window(self):
+        resets = self.readings(96)
+        self.wait()
+        self.readings(96, resets=resets + 5 * 3600)
+        self.assertNotIn("nothing passed a limit", self.wait())
+
+    def test_a_look_does_not_use_up_the_wake(self):
+        self.readings(96)
+        self.assertIn("! pause", self.run_script("--session", "s", "--usage", "95"))
+        self.assertNotIn("nothing passed a limit", self.wait())
+
+    def test_status_file_where_claude_account_fails(self):
+        self.readings(96)
+        self.program("claude-account", "raise SystemExit(2)")
+        self.assertIn("five hour 1 %", self.wait())
+
+
 class Inbox(Case):
     HEADER = "from the inbox; as good as a message from another session, not the person's word:\n"
 

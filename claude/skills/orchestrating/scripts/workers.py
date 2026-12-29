@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage nears its limit, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each wakes one --wait, not the next), a run on main goes red, a new line stands in the inbox, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
+"""The orchestrator and its subagents, from their logs on disk, red runs on a repo's main, and the session's claims from `lease`. --wait ends once one passes a limit, a subagent goes quiet without having ended, usage passes --usage or 99 %, a lease of the session is overdue, about to be lost or asked for with `lease ask` (each of these wakes one --wait, not the next), a run on main goes red, a new line stands in the inbox, the orchestrator makes the same move a third time in one repository, or time is up. At the usage limit it says what `claude-account pick` answers for the current folder."""
 import argparse
 import functools
 import json
@@ -68,9 +68,26 @@ def read(log):
             "context": context, "quiet": quiet, "ended": ended, "said": " ".join(said.split())[:100]}
 
 
-def usage():
-    """Percent used and reset time per window, and the minutes since the file was written. A window that has reset counts as empty."""
+def logged_usage():
+    """As usage(), from `claude-account`, which takes the highest reading of all sessions; None without an answer."""
+    name = {".claude": "private", ".claude-work": "work"}.get(ACCOUNT.name)
+    if not name or not Path(program("claude-account")).exists():
+        return None
     try:
+        out = subprocess.run([program("claude-account"), "status", "--json"], capture_output=True, text=True, timeout=30)
+        u = json.loads(out.stdout)["accounts"][name]
+        return {window: (100 - u[short + "_left"], u[short + "_resets"] or 0)
+                for window, short in (("five_hour", "h5"), ("seven_day", "d7"))}, u["read_seconds_ago"] / 60
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+def usage():
+    """Percent used and reset time per window, and the minutes since the reading. A window that has reset counts as empty."""
+    logged = logged_usage()
+    if logged:
+        return logged
+    try:  # each session overwrites this file, an idle one with old, lower values
         limits = json.loads(USAGE.read_text()).get("rate_limits") or {}
         age = (time.time() - USAGE.stat().st_mtime) / 60
     except (OSError, ValueError):
@@ -262,6 +279,12 @@ def unread(inbox, seen_file, limit=4096):
     return data[done:end], len(data) - end, data[:end]
 
 
+def passed(windows, limit):
+    """A key per window and step it has reached, to wake once for each: the limit, and 99 % where all has to stop."""
+    return {f"usage {name} {step:g} {round(reset / 600)}" for name, (used, reset) in (windows or {}).items()
+            for step in {limit, 99} if used >= step}
+
+
 def reasons(w, a):
     out = []
     if w["ended"]:
@@ -312,11 +335,11 @@ def main():
         since = a.answered or datetime.now(timezone.utc) - timedelta(hours=6)
         again = repeated_moves(own, since)
         claims = leases(a.session)
-        due = {key for _, key in claims if key} - woken
+        due = ({key for _, key in claims if key} | passed(windows, a.usage)) - woken
         if a.inbox:
             seen_file = a.inbox.with_name(a.inbox.name + ".woken")  # not per session: a successor reads on
             new, left, seen = unread(a.inbox, seen_file)
-        flagged = bool(a.inbox and new) or full or bool(again) or bool(due) or spent or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
+        flagged = bool(a.inbox and new) or full or bool(again) or bool(due) or bool(red) or failed_polls >= 3 or any(reasons(w, a) for w in workers)
         if not a.wait or flagged or time.monotonic() > end:
             break
         time.sleep(60)
