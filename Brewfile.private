@@ -1,6 +1,5 @@
 brew "graalvm"
 brew "id3lib"
-brew "libsodium"
 brew "ncdu"
 brew "protobuf"
 brew "arlol/tap/rss-to-mail"
