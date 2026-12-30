@@ -235,7 +235,27 @@ setupHandoff() {
         ActivityReceivingAllowed -bool false
 }
 
+# which Mac this is decides between Brewfile.private and Brewfile.work
+setupHomebrew() {
+    local scriptPath
+    scriptPath=$( cd "$( dirname "$0" )" && pwd )
+
+    local machineFile="${scriptPath}/config/homebrew/machine"
+    local machine=""
+
+    if [ -s "${machineFile}" ]; then
+        return
+    fi
+
+    until [ "${machine}" = "private" ] || [ "${machine}" = "work" ]; do
+        read -r -p "Is this Mac private or work? " machine \
+            || fail "Write private or work to ${machineFile}"
+    done
+    echo "${machine}" > "${machineFile}"
+}
+
 setupHome
+setupHomebrew
 setupBin
 setupVSCode
 setupSdkman
