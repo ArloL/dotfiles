@@ -1,7 +1,6 @@
 tap "atlassian/acli"
 tap "openai/tools"
 brew "bash"
-brew "caddy"
 brew "docker"
 brew "docker-compose"
 brew "elan-init"
