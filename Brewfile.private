@@ -1,7 +1,6 @@
 brew "graalvm"
 brew "id3lib"
 brew "ncdu"
-brew "protobuf"
 brew "arlol/tap/rss-to-mail"
 cask "adobe-digital-editions"
 cask "anki"
