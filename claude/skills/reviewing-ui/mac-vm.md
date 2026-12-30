@@ -1,6 +1,6 @@
 # A macOS VM to drive Mac apps in
 
-Runs without a window, away from the owner's screen, keyboard and data. Each review starts from a fresh clone of the image in `~/.tart`; needs `tart` from `Brewfile.work`. `scripts/mac-vm/vm`:
+Runs without a window, away from the owner's screen, keyboard and data. Each review starts from a fresh clone of the image in `~/.tart`; needs `tart` from the Brewfile. `scripts/mac-vm/vm`:
 
 | | Does |
 |---|---|
