@@ -135,48 +135,24 @@
 * `git push` to setup github credentials
 * Homebrew
     * https://brew.sh/
+    * `cd ~/.dotfiles && brew bundle install` installs the apps and tools below
+    * `~/.dotfiles/install-macos.sh` again, for the apps that are installed now
 * Source Code Pro
-    * `brew install --cask font-source-code-pro`
     * Terminal
         * Settings…
             * Profiles
                 * All
                     * Text: Source Code Pro 16pt
 * Visual Studio Code
-    * `brew install visual-studio-code`
-    * `~/.dotfiles/install-macos.sh`
     * `code --install-extension morrislaptop.vscode-open-in-sourcetree`
 * Firefox
-    * `brew install firefox`
     * see firefox.markdown
-* BetterTouchTool
-    * `brew install bettertouchtool`
-    * install license
-    * import preset
-    * Settings/Preferences
-        * Basic
-            * General
-                * Launch BetterTouchTool on startup
-        * BTT Remote
-            * Enable BTT Remote support
-        * Advanced Settings
-            * Scripting BTT
-                * Allow external BetterTouchTool Scripting: disabled
-* Arq
-    * `brew install arq`
+* Arq (private Mac)
     *   …
 * Signal
-    * `brew install signal`
     * Open
     * Link with Phone
-* SourceTree
-    * `brew install sourcetree`
-* VLC
-    * `brew install vlc`
-* Disk Inventory X
-    * `brew install disk-inventory-x`
 * KeepingYouAwake
-    * `brew install keepingyouawake`
     * Open
     * Settings…
         * General
@@ -189,27 +165,19 @@
                 * 40%
         * Advanced
             * Allow the display to sleep: enabled
-* LibreOffice
-    * `brew install libreoffice`
 * The Unarchiver
-    * `brew install the-unarchiver`
     * Archive Formats
         * Select all
     * Extraction
         * Move the archive to the trash: enabled
 * mise
-    * `brew install mise`
+    * `mise install`
     * `ln -s ~/.local/share/mise ~/.asdf`
 * Java Development?
-    * `brew install maven openjdk`
-    * `mise use -g java@temurin-26.0.0`
     * `sudo mkdir /Library/Java/JavaVirtualMachines/temurin-26`
     * `sudo ln -s ~/.local/share/mise/installs/java/temurin-26/Contents /Library/Java/JavaVirtualMachines/temurin-26/Contents`
     * `sudo mkdir /Library/Java/JavaVirtualMachines/temurin-latest`
     * `sudo ln -s ~/.local/share/mise/installs/java/temurin-latest/Contents /Library/Java/JavaVirtualMachines/temurin-latest/Contents`
-* JavaScript Development?
-    * `brew install yarn`
-    * `mise use --global node@22`
 * Finder Quick Actions
     * `~/.dotfiles/macos-services/install-services.sh`
     * run this again after installing apps, only the ones that are installed get a Quick Action
