@@ -33,8 +33,8 @@ jobs:
       with:
         persist-credentials: false
     - run: python3 -m unittest discover -s config/claude/tests
-    - run: python3 -m unittest discover -s bin/tests -p test_pkill.py
-      if: ${{ !cancelled() }}
+    - if: ${{ !cancelled() }}
+      run: python3 -m unittest discover -s bin/tests -p test_pkill.py
   macos:
     runs-on: macos-latest
     timeout-minutes: 15
@@ -46,9 +46,9 @@ jobs:
         persist-credentials: false
     # one job for all, as macOS runners are scarce; macOS's own Python, as the tools run on it
     - run: /usr/bin/python3 -m unittest discover -s config/claude/tests
-    - run: /usr/bin/python3 -m unittest discover -s claude/skills/orchestrating/scripts
-      if: ${{ !cancelled() }}
-    - run: /usr/bin/python3 -m unittest discover -s claude/skills/cloud-sessions/scripts
-      if: ${{ !cancelled() }}
-    - run: /usr/bin/python3 -m unittest discover -s bin/tests
-      if: ${{ !cancelled() }}
+    - if: ${{ !cancelled() }}
+      run: /usr/bin/python3 -m unittest discover -s claude/skills/orchestrating/scripts
+    - if: ${{ !cancelled() }}
+      run: /usr/bin/python3 -m unittest discover -s claude/skills/cloud-sessions/scripts
+    - if: ${{ !cancelled() }}
+      run: /usr/bin/python3 -m unittest discover -s bin/tests
