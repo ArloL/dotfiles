@@ -96,4 +96,5 @@ claude-account start CHECKOUT --name NAME-NN \
 - A fresh agent compares plan and result, without your opinion, while the workstream is still searching or building; not for a small cycle.
 - Review the number of workers here, in a small cycle too, by what the log says of load and memory at each start: one more if work waited while the machine had room; one fewer if tests ran late by the load, memory ran out, they got in each other's way, or their reports waited for you.
 - Change at most one thing in how you work, and say how the next cycle shows whether it helped. If it didn't, undo it. What the person decided is not yours to change.
+- A new check gets its place in the work: a step in the brief or the handover, or a job in CI. Only if the person asked for it does one run by itself when a session starts.
 - The page ends with a part the person reads in two minutes: what got better for them, what went wrong, what it cost, questions with your pick. Leave nothing running.
